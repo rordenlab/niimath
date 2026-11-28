@@ -294,6 +294,15 @@ extern void powell_newuoa_free_threadlocal(void);
 
 static GA_setup *gstup = NULL;  /* current setup for optimizer callback */
 
+static int al_max_threads(void)
+{
+#ifdef _OPENMP
+    return omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
+
 static int aff_use_before = 0, aff_use_after = 0;
 static mat44 aff_before, aff_after;
 
@@ -1318,6 +1327,8 @@ static AL_TLOCAL int al_nbin = 0, al_nbp = 0, al_nbm = 0;
 static AL_TLOCAL int al_nbp_cap = 0;
 static AL_TLOCAL unsigned char *al_good = NULL;  /* build_2Dhist per-eval good[] mask, reused */
 static AL_TLOCAL int al_good_cap = 0;
+static AL_TLOCAL float *al_hpart = NULL;   /* per-chunk partial histograms (caller-owned) */
+static AL_TLOCAL size_t al_hpart_cap = 0;
 static AL_TLOCAL int al_hist_oom = 0;   /* set ONLY on a histogram-buffer alloc failure in
                                            build_2Dhist, so the cost path can distinguish a real
                                            OOM (reject → AL_BIGVAL) from a legitimately empty
@@ -1347,6 +1358,8 @@ static void clear_2Dhist(void)
     if (al_yc)  { free(al_yc);  al_yc = NULL; }
     if (al_xyc) { free(al_xyc); al_xyc = NULL; }
     if (al_good) { free(al_good); al_good = NULL; }
+    if (al_hpart) { free(al_hpart); al_hpart = NULL; }
+    al_hpart_cap = 0;
     al_nbp_cap = 0; al_good_cap = 0;
     reset_2Dhist_state();
 }
@@ -1373,6 +1386,52 @@ static int ensure_2Dhist_capacity(int nbp)
     return 0;
 }
 
+#define AL_HIST_CHUNK  65536   /* points per histogram chunk ... */
+#define AL_HIST_NCHUNK 64      /* ... up to this many: chunking depends on n only */
+#define AL_HIST_PER(nbp) ((size_t)(nbp) * (nbp) + 2 * (size_t)(nbp) + 1)
+/* One chunk's partial histogram (clip is a constant at each call, so each mode gets its own
+   loop). Layout: joint nbp x nbp, then x marginal, y marginal, weight sum. */
+#if defined(_MSC_VER)
+#define AL_INLINE static __forceinline
+#else
+#define AL_INLINE static inline __attribute__((always_inline))
+#endif
+AL_INLINE void al_hist_chunk(const int clip, int i0, int i1, float *hxy, int nbp,
+    const unsigned char *good, const float *x, const float *y, const float *w,
+    float xb, float yb, float xs, float ys, float xtop, float ytop)
+{
+    int nbm = nbp - 2;
+    float *hx = hxy + (size_t)nbp * nbp, *hy = hx + nbp, nw = 0.0f;
+    memset(hxy, 0, AL_HIST_PER(nbp) * sizeof(float));
+    for (int i = i0; i < i1; i++) {
+        if (!good[i]) continue;
+        float xx = x[i], yy = y[i];
+        int j, k;
+        if (clip && xx < xb) { j = 0; xx = 0.0f; }
+        else if (clip && xx > xtop) { j = nbm; xx = 1.0f; }
+        else { xx = (clip ? 1.0f : 0.0f) + (xx - xb) * xs; j = (int)xx; xx -= j; }
+        if (clip && yy < yb) { k = 0; yy = 0.0f; }
+        else if (clip && yy > ytop) { k = nbm; yy = 1.0f; }
+        else { yy = (clip ? 1.0f : 0.0f) + (yy - yb) * ys; k = (int)yy; yy -= k; }
+        float x1 = 1.0f - xx, y1 = 1.0f - yy, wv = (w == NULL) ? 1.0f : w[i];
+        nw += wv;
+        hx[j] += x1 * wv; hx[j + 1] += xx * wv;
+        hy[k] += y1 * wv; hy[k + 1] += yy * wv;
+        hxy[j + k * nbp] += x1 * (y1 * wv);       hxy[j + 1 + k * nbp] += xx * (y1 * wv);
+        hxy[j + (k + 1) * nbp] += x1 * (yy * wv); hxy[j + 1 + (k + 1) * nbp] += xx * (yy * wv);
+    }
+    hy[nbp] = nw;
+}
+
+/* Add one partial histogram (al_hist_chunk layout) into this thread's histogram. */
+static void al_hist_add(const float *hxy, int nbp)
+{
+    const float *hx = hxy + (size_t)nbp * nbp, *hy = hx + nbp;
+    for (int q = 0; q < nbp * nbp; q++) al_xyc[q] += hxy[q];
+    for (int q = 0; q < nbp; q++) { al_xc[q] += hx[q]; al_yc[q] += hy[q]; }
+    al_nww += hy[nbp];
+}
+
 /* Build 2D histogram with CLEQWD edge-bin mode (matching AFNI's xyclip path).
    xbot/xtop and ybot/ytop are CLEQWD clip ranges. Values outside the clip
    range are binned into edge bins (0 and nbm) rather than excluded, keeping
@@ -1382,8 +1441,7 @@ static void build_2Dhist(int n, float xbot, float xtop, float *x,
                                 float ybot, float ytop, float *y, float *w,
                                 float xmemtop, float ymemtop)
 {
-    int ii, jj, kk, ngood;
-    float xi, yi, xx, yy, x1, y1, ww;
+    int ngood;
     unsigned char *good;
     float xdbot, xdtop, ydbot, ydtop; /* actual data range */
 
@@ -1406,29 +1464,33 @@ static void build_2Dhist(int n, float xbot, float xtop, float *x,
        (xmemtop/ymemtop). This is AFNI's `good[]` over [min, topclip] — it excludes bright
        outliers (e.g. a T2 source's CSF/fat/orbits, non-brain the T1 base lacks) so they can't
        bias the fit toward a shrunk overlap. xmemtop<=0 disables the drop for that axis. */
-    for (ii = 0; ii < n; ii++)
-        good[ii] = GOODVAL(x[ii]) && GOODVAL(y[ii])
-                   && (xmemtop <= 0.0f || x[ii] <= xmemtop)
-                   && (ymemtop <= 0.0f || y[ii] <= ymemtop);
-
-    /* Find actual data range */
+    /* Membership, the members' data range, then in-range counting: exact (min/max/integer),
+       so parallel order cannot change them. Top level only, like the chunk loop below. */
     xdbot = WAY_BIG; xdtop = -WAY_BIG;
     ydbot = WAY_BIG; ydtop = -WAY_BIG;
-    for (ii = 0; ii < n; ii++) {
-        if (!good[ii]) continue;
-        if (x[ii] > xdtop) xdtop = x[ii];
-        if (x[ii] < xdbot) xdbot = x[ii];
-        if (y[ii] > ydtop) ydtop = y[ii];
-        if (y[ii] < ydbot) ydbot = y[ii];
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n > 100000 && !omp_in_parallel()) \
+        reduction(min:xdbot,ydbot) reduction(max:xdtop,ydtop)
+#endif
+    for (int i = 0; i < n; i++) {
+        float xv = x[i], yv = y[i];
+        if (GOODVAL(xv) && GOODVAL(yv) && (xmemtop <= 0.0f || xv <= xmemtop)
+                && (ymemtop <= 0.0f || yv <= ymemtop)) {
+            if (xv > xdtop) xdtop = xv;
+            if (xv < xdbot) xdbot = xv;
+            if (yv > ydtop) ydtop = yv;
+            if (yv < ydbot) ydbot = yv;
+        }
     }
     if (xdbot >= xdtop || ydbot >= ydtop) { return; }
 
-    /* Count good values in actual data range */
-    memset(good, 0, n);
-    for (ngood = ii = 0; ii < n; ii++) {
-        if (RANGVAL(x[ii], xdbot, xdtop) && RANGVAL(y[ii], ydbot, ydtop) && WW(ii) > 0.0f) {
-            good[ii] = 1; ngood++;
-        }
+    ngood = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(n > 100000 && !omp_in_parallel()) reduction(+:ngood)
+#endif
+    for (int i = 0; i < n; i++) {
+        good[i] = RANGVAL(x[i], xdbot, xdtop) && RANGVAL(y[i], ydbot, ydtop) && WW(i) > 0.0f;
+        ngood += good[i];
     }
     if (ngood == 0) { return; }
 
@@ -1449,59 +1511,43 @@ static void build_2Dhist(int n, float xbot, float xtop, float *x,
     int xyclip = (xbot < xtop) &&
                  (xdbot < xbot) && (xbot < xtop) && (xtop < xdtop) &&
                  (ydbot < ybot) && (ybot < ytop) && (ytop < ydtop);
+    /* CLEQWD edge-bin mode (AFNI's xyclip path): values below clip go to bin 0, above clip to
+       bin nbm, the clip range spread linearly over bins 1..nbm-1. Otherwise equal-size bins
+       over the data range. */
+    float xs = xyclip ? (al_nbin - 2.000001f) / (xtop - xbot) : al_nbm / (xdtop - xdbot);
+    float ys = xyclip ? (al_nbin - 2.000001f) / (ytop - ybot) : al_nbm / (ydtop - ydbot);
+    float xb = xyclip ? xbot : xdbot, yb = xyclip ? ybot : ydbot;
 
-    if (xyclip) {
-        /* CLEQWD edge-bin mode (AFNI's xyclip path):
-           values below clip go to bin 0, above clip go to bin nbm,
-           clip range is divided into bins 1..nbm-1 with linear spread */
-        xi = (al_nbin - 2.000001f) / (xtop - xbot);
-        yi = (al_nbin - 2.000001f) / (ytop - ybot);
-        for (ii = 0; ii < n; ii++) {
-            if (!good[ii]) continue;
-            /* X binning with edge bins */
-            xx = x[ii];
-            if (xx < xbot) { jj = 0; xx = 0.0f; }
-            else if (xx > xtop) { jj = al_nbm; xx = 1.0f; }
-            else { xx = 1.0f + (xx - xbot) * xi; jj = (int)xx; xx = xx - jj; }
-            /* Y binning with edge bins */
-            yy = y[ii];
-            if (yy < ybot) { kk = 0; yy = 0.0f; }
-            else if (yy > ytop) { kk = al_nbm; yy = 1.0f; }
-            else { yy = 1.0f + (yy - ybot) * yi; kk = (int)yy; yy = yy - kk; }
-
-            x1 = 1.0f - xx; y1 = 1.0f - yy;
-            ww = WW(ii); al_nww += ww;
-
-            al_xc[jj] += x1 * ww; al_xc[jj + 1] += xx * ww;
-            al_yc[kk] += y1 * ww; al_yc[kk + 1] += yy * ww;
-
-            XYC(jj,     kk    ) += x1 * (y1 * ww);
-            XYC(jj + 1, kk    ) += xx * (y1 * ww);
-            XYC(jj,     kk + 1) += x1 * (yy * ww);
-            XYC(jj + 1, kk + 1) += xx * (yy * ww);
-        }
-    } else {
-        /* Equal-size bins with linear spread (no CLEQWD or data within clip) */
-        float xb = xdbot, yb = ydbot;
-        xi = al_nbm / (xdtop - xdbot);
-        yi = al_nbm / (ydtop - ydbot);
-        for (ii = 0; ii < n; ii++) {
-            if (!good[ii]) continue;
-            xx = (x[ii] - xb) * xi;
-            jj = (int)xx; xx = xx - jj; x1 = 1.0f - xx;
-            yy = (y[ii] - yb) * yi;
-            kk = (int)yy; yy = yy - kk; y1 = 1.0f - yy;
-            ww = WW(ii); al_nww += ww;
-
-            al_xc[jj] += x1 * ww; al_xc[jj + 1] += xx * ww;
-            al_yc[kk] += y1 * ww; al_yc[kk + 1] += yy * ww;
-
-            XYC(jj,     kk    ) += x1 * (y1 * ww);
-            XYC(jj + 1, kk    ) += xx * (y1 * ww);
-            XYC(jj,     kk + 1) += x1 * (yy * ww);
-            XYC(jj + 1, kk + 1) += xx * (yy * ww);
-        }
+    /* Fixed chunks (count from n only) accumulate partial histograms that are added in chunk
+       order, so the result is the same for any thread count. From the top level (a serial
+       Powell run) the chunks run in parallel, one buffer each; otherwise one buffer is reused
+       and each chunk added as it completes (same sums). */
+    int nbp = al_nbp, nch = (n + AL_HIST_CHUNK - 1) / AL_HIST_CHUNK;  /* locals: al_* are thread-local */
+    if (nch > AL_HIST_NCHUNK) nch = AL_HIST_NCHUNK;
+    int csz = (n + nch - 1) / nch, par = 0;
+#ifdef _OPENMP
+    par = nch > 1 && !omp_in_parallel() && omp_get_max_threads() > 1;
+#endif
+    size_t per = AL_HIST_PER(nbp), need = per * (par ? nch : 1);
+    if (al_hpart_cap < need) {
+        free(al_hpart);
+        al_hpart = (float *)malloc(need * sizeof(float));
+        al_hpart_cap = al_hpart ? need : 0;
     }
+    if (!al_hpart) { al_hist_oom = 1; return; }
+    float *part = al_hpart;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if(par)
+#endif
+    for (int c = 0; c < nch; c++) {
+        int i1 = (c + 1) * csz < n ? (c + 1) * csz : n;
+        float *h = part + (par ? per * c : 0);
+        if (xyclip) al_hist_chunk(1, c * csz, i1, h, nbp, good, x, y, w, xb, yb, xs, ys, xtop, ytop);
+        else        al_hist_chunk(0, c * csz, i1, h, nbp, good, x, y, w, xb, yb, xs, ys, xtop, ytop);
+        if (!par) al_hist_add(h, nbp);
+    }
+    if (par)
+        for (int c = 0; c < nch; c++) al_hist_add(part + per * c, nbp);
 }
 
 static void normalize_2Dhist(void)
@@ -2056,10 +2102,9 @@ static void al_clip_to_source_range(float * restrict v, int n,
 static int GA_get_warped_values(int nmpar, double *mpar, float *avm)
 {
     (void)nmpar;
-    int npar, ii, jj, kk, qq, pp, npp, mm, nx, ny, nxy, npt, nall, nper;
+    int npar, ii, pp, nx, ny, nxy, npt, nall, nper;
     float *wpar, v;
     float *imf = NULL, *jmf = NULL, *kmf = NULL;
-    float *imw, *jmw, *kmw;
     float *aim;
 
     npar = gstup->wfunc_numpar;
@@ -2121,51 +2166,64 @@ static int GA_get_warped_values(int nmpar, double *mpar, float *avm)
         nall = (nper < npt) ? nper : npt;
     }
 
-    /* Reuse thread-local warp buffer (holds imw,jmw,kmw contiguously) */
-    if (tl_wbuf_len < nall * 3) {
-        free(tl_wbuf);
-        tl_wbuf = (float *)malloc(nall * 3 * sizeof(float));
-        tl_wbuf_len = tl_wbuf ? nall * 3 : 0;  /* only update length on success */
-    }
-    if (!tl_wbuf || (alloc_ijk && (!imf || !jmf || !kmf))) {
-        if (alloc_ijk) { free(imf); free(jmf); free(kmf); }
+    if (alloc_ijk && (!imf || !jmf || !kmf)) {
+        free(imf); free(jmf); free(kmf);
         return 1;
     }
-    imw = tl_wbuf;
-    jmw = tl_wbuf + nall;
-    kmw = tl_wbuf + nall * 2;
-
     nx = gstup->bnx; ny = gstup->bny; nxy = nx * ny;
-
-    /* Send parameters to warp function for setup */
-    gstup->wfunc(npar, wpar, 0, NULL, NULL, NULL, NULL, NULL, NULL);
 
     /* Choose source image (smoothed if available) */
     aim = (gstup->ajims != NULL && mpar != NULL) ? gstup->ajims : gstup->ajim;
 
-    /* Process in chunks */
-    for (pp = 0; pp < npt; pp += nall) {
-        npp = nall;
-        if (npp > npt - pp) npp = npt - pp;
-
-        if (alloc_ijk) {
-            for (qq = 0; qq < npp; qq++) {
-                mm = pp + qq;
-                ii = mm % nx; kk = mm / nxy; jj = (mm - kk * nxy) / nx;
-                imf[qq] = (float)ii; jmf[qq] = (float)jj; kmf[qq] = (float)kk;
-            }
-        } else {
-            imf = gstup->im_ar + pp;
-            jmf = gstup->jm_ar + pp;
-            kmf = gstup->km_ar + pp;
+    /* A serial Powell run (no enclosing parallel region) splits the points over the top-level
+       team; inside a parallel candidate loop they stay serial. Warp + interpolation is per
+       point, so the result is bit-identical for any thread count or chunking. */
+    int failed = 0;
+#ifdef _OPENMP
+    int split = !alloc_ijk && !omp_in_parallel() && npt >= 131072;
+    if (split) {
+        int per = (npt + omp_get_max_threads() - 1) / omp_get_max_threads();
+        if (per < nall) nall = per;
+    }
+    #pragma omp parallel if(split) reduction(|:failed)
+#endif
+    {
+        /* Reuse thread-local warp buffer (holds imw,jmw,kmw contiguously) */
+        if (tl_wbuf_len < nall * 3) {
+            free(tl_wbuf);
+            tl_wbuf = (float *)malloc(nall * 3 * sizeof(float));
+            tl_wbuf_len = tl_wbuf ? nall * 3 : 0;  /* only update length on success */
         }
-
-        /* Warp control points */
-        gstup->wfunc(npar, NULL, npp, imf, jmf, kmf, imw, jmw, kmw);
-
-        /* Interpolate source at warped locations */
-        al_interp(aim, gstup->anx, gstup->any, gstup->anz,
-                  gstup->interp_code, npp, imw, jmw, kmw, avm + pp);
+        if (!tl_wbuf) failed = 1;
+        float *imw = tl_wbuf, *jmw = imw ? imw + nall : NULL, *kmw = imw ? imw + 2 * nall : NULL;
+        /* Send parameters to this thread's warp function for setup */
+        gstup->wfunc(npar, wpar, 0, NULL, NULL, NULL, NULL, NULL, NULL);
+        int nchunk = (npt + nall - 1) / nall;
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int c = 0; c < nchunk; c++) {
+            if (!imw) continue;
+            int pp = c * nall, npp = npt - pp < nall ? npt - pp : nall;
+            float *ip, *jp, *kp;
+            if (alloc_ijk) {
+                for (int q = 0; q < npp; q++) {
+                    int m = pp + q, k = m / nxy, j = (m - k * nxy) / nx;
+                    imf[q] = (float)(m % nx); jmf[q] = (float)j; kmf[q] = (float)k;
+                }
+                ip = imf; jp = jmf; kp = kmf;
+            } else {
+                ip = gstup->im_ar + pp; jp = gstup->jm_ar + pp; kp = gstup->km_ar + pp;
+            }
+            /* Warp control points, then interpolate source at warped locations */
+            gstup->wfunc(npar, NULL, npp, ip, jp, kp, imw, jmw, kmw);
+            al_interp(aim, gstup->anx, gstup->any, gstup->anz,
+                      gstup->interp_code, npp, imw, jmw, kmw, avm + pp);
+        }
+    }
+    if (failed) {
+        if (alloc_ijk) { free(imf); free(jmf); free(kmf); }
+        return 1;
     }
 
     /* imw/jmw/kmw and wpar are thread-local — not freed per call */
@@ -2818,6 +2876,40 @@ static void al_scalar_setup(GA_setup *stup)
     if (stup->blokset) { free_GA_BLOK_set(stup->blokset); stup->blokset = NULL; }
 
     stup->setup = AL_SMAGIC;
+}
+
+/*--- Powell-refine candidate sets in place; cost[i] = final cost (AL_BIGVAL on OOM); maxsteps
+      (per set) overrides maxstep. mfac/afac (main thread's thread-local factors) are re-applied
+      per worker. Few sets with many points run in turn so each evaluation's warp and histogram
+      use the whole top-level team; else one set per thread. Two loops, not if(false): that
+      would nest those teams, whose thread-local buffers libgomp leaks. Same results either way. ---*/
+static float al_refine_one(int nfr, double *wpar, double rstart, double rend, int maxstep,
+                           float mfac, float afac)
+{
+    float old_mfac, old_afac;
+    powell_get_mfac(&old_mfac, &old_afac);
+    powell_set_mfac(mfac, afac);
+    int prc = powell_newuoa(nfr, wpar, rstart, rend, maxstep, GA_scalar_fitter);
+    float cost = (prc < 0) ? AL_BIGVAL : (float)GA_scalar_fitter(nfr, wpar);
+    powell_set_mfac(old_mfac, old_afac);
+    return cost;
+}
+
+static void al_refine_sets(int n, int nfr, double **wpar, float *cost, double rstart,
+                           double rend, int maxstep, const int *maxsteps, float mfac, float afac)
+{
+    if (n * 4 <= al_max_threads() && gstup->npt_match >= 131072) {
+        for (int i = 0; i < n; i++)
+            cost[i] = al_refine_one(nfr, wpar[i], rstart, rend,
+                                    maxsteps ? maxsteps[i] : maxstep, mfac, afac);
+        return;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic)
+#endif
+    for (int i = 0; i < n; i++)
+        cost[i] = al_refine_one(nfr, wpar[i], rstart, rend,
+                                maxsteps ? maxsteps[i] : maxstep, mfac, afac);
 }
 
 /*--- Optimize: run powell_newuoa on the current setup ---*/
@@ -4288,18 +4380,8 @@ static int al_register(nifti_image *source, nifti_image *base,
            Same hoist as the coarse pass already does before its parallel regions. */
         al_ensure_blokset(&stup);
 
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic)
-#endif
-        for (int ib = 0; ib < tfdone; ib++) {
-            float old_mfac, old_afac;
-            powell_get_mfac(&old_mfac, &old_afac);
-            powell_set_mfac(mfac_m, mfac_a);
-            int prc = powell_newuoa(nfr_ref, cand_wpar[ib], rstart_ref, rend_ref,
-                         maxstep_ref, GA_scalar_fitter);
-            tfcost[ib] = (prc < 0) ? AL_BIGVAL : (float)GA_scalar_fitter(nfr_ref, cand_wpar[ib]);
-            powell_set_mfac(old_mfac, old_afac);
-        }
+        al_refine_sets(tfdone, nfr_ref, cand_wpar, tfcost, rstart_ref, rend_ref,
+                       maxstep_ref, NULL, mfac_m, mfac_a);
 
         /* Unpack results back to tfparm */
         for (int ib = 0; ib < tfdone; ib++) {
@@ -4393,6 +4475,7 @@ static int al_register(nifti_image *source, nifti_image *base,
                 reg_rc = 1; goto al_cleanup;
             }
             cand_rtb[ib] = (ib == tfdone - 1) ? 2 * num_rtb : num_rtb;
+            if (cand_rtb[ib] <= 4 * nfr + 5) cand_rtb[ib] = 6666;
             /* Convert from val_init space to normalized 0-1 for powell */
             int qi = 0;
             for (jj = 0; jj < stup.wfunc_numpar; jj++) {
@@ -4414,19 +4497,8 @@ static int al_register(nifti_image *source, nifti_image *base,
         al_ensure_blokset(&stup);
         /* re-apply the main thread's thread-local sampling factors per worker */
         float fc_mfac, fc_afac; powell_get_mfac(&fc_mfac, &fc_afac);
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic)
-#endif
-        for (int ib = 0; ib < tfdone; ib++) {
-            int maxstep = cand_rtb[ib];
-            if (maxstep <= 4 * nfr + 5) maxstep = 6666;
-            float old_mfac, old_afac;
-            powell_get_mfac(&old_mfac, &old_afac);
-            powell_set_mfac(fc_mfac, fc_afac);
-            int prc = powell_newuoa(nfr, cand_wpar[ib], rad, 0.01 * rad, maxstep, GA_scalar_fitter);
-            cand_cost[ib] = (prc < 0) ? AL_BIGVAL : (float)GA_scalar_fitter(nfr, cand_wpar[ib]);
-            powell_set_mfac(old_mfac, old_afac);
-        }
+        al_refine_sets(tfdone, nfr, cand_wpar, cand_cost, rad, 0.01 * rad, 0, cand_rtb,
+                       fc_mfac, fc_afac);
 
         /* Unpack results back to ffparm */
         for (int ib = 0; ib < tfdone; ib++) {
