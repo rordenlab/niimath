@@ -417,13 +417,13 @@ ifneq ($(STCFLAGS),)
 endif
 
 # The prebuilt registration objects are compiled with flags that depend on command-line
-# toggles (OMP=0, GPL=1, CNAME, feature flags), but make keys rebuilds on source timestamps
+# toggles (OMP=0, GPL=1, CNAME and its version, feature flags), but make keys rebuilds on source timestamps
 # only. Without a flag dependency, `make` then `make OMP=0` reuses the OpenMP-compiled objects
 # and the link FAILS (unresolved __kmpc_*/omp_* in allineate.o). Fix: a flag-signature stamp.
 # `.al_obj_flags` is regenerated every build but only its CONTENTS change (and thus its mtime)
 # when the signature changes, so the three .o rebuild exactly when — and only when — the
 # object-affecting flags change. No `make -B` needed.
-AL_OBJ_SIG := $(CNAME)|$(CFLAGS)|$(AFLAGS)
+AL_OBJ_SIG := $(CNAME)|$(shell $(CNAME) --version 2>/dev/null | head -1)|$(CFLAGS)|$(AFLAGS)
 .PHONY: force_al_flags
 force_al_flags: ;
 .al_obj_flags: force_al_flags
