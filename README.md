@@ -646,7 +646,7 @@ Converts the current image to a triangulated mesh. The output filename extension
 | Option | Description |
 |---|---|
 | `-i <isovalue>` | Isosurface: `d` (dark), `m` (medium), `b` (bright) or a number. The `d`, `m` and `b` values use Otsu's method. Default `m`. |
-| `-a <atlasFile>` | Mesh each region of an atlas. One mesh per label, named by the label file. |
+| `-a <atlasFile>` | Mesh each region of an atlas. One mesh per label, named by the label file. Labels must be integers from 1 to 65535. |
 | `-b <0\|1>` | Fill bubbles, meaning interior cavities, before meshing. Default 0. |
 | `-l <0\|1>` | Keep only the largest connected object. Default 1. |
 | `-n <0\|1>` | Use the half-edge simplifier. Only in a `Q2=1` build. |
@@ -654,10 +654,12 @@ Converts the current image to a triangulated mesh. The output filename extension
 | `-p <0\|1>` | Smooth the volume before marching cubes. Default 1. |
 | `-q <0\|1\|2>` | Quality: 0 quick, 1 balanced, 2 precise. Default 2, which adds self-intersection guards and a lossless finish. |
 | `-s <iterations>` | Post-smooth the mesh with Humphrey's Classes. Default 0. |
-| `-r <fraction>` | Reduce to this fraction of the triangles. 1 means no simplification. Default 0.25. |
+| `-r <fraction>` | Reduce to this fraction of the triangles. Must be above 0 and at most 1. 1 means no simplification. Default 0.25. |
 | `-v <0\|1>` | Verbose. Prints a mesh check after every stage. Default 1. |
 
-A mesh can also be the input. `niimath in.mz3 -s 10 -r 0.5 out.mz3` accepts `-r`, `-s`, `-q` and `-v`.
+A mesh can also be the input. `niimath in.mz3 -s 10 -r 0.5 out.mz3` accepts `-r`, `-s`, `-q` and `-v`. Duplicate faces in an input mesh are removed, along with any vertices they leave unused.
+
+The image needs at least 2 voxels along each axis. Vertices use the sform. Without an sform they use the qform, or the voxel size when neither exists. NaN and -Inf voxels become the lowest finite value, and +Inf voxels the highest. niimath exits non-zero when it cannot write a mesh, including any one region of an atlas.
 
 ### `-bitmap [overlay] [opts] <output.png>`
 

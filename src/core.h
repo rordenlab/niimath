@@ -167,7 +167,7 @@ double xyz_units_to_mm(int xyz_units); // NIfTI spatial-unit -> mm scale (m=1000
 vec4 setVec4(float x, float y, float z);
 vec4 nifti_vect44mat44_mul(vec4 v, mat44 m );
 int neg_determ(nifti_image * nim);
-int nifti_mesh(nifti_image * nim, float darkThresh, float midThresh, float brightThresh, float imgMax, int arg, int argc, char *argv[]);
+int nifti_mesh(nifti_image * nim, int arg, int argc, char *argv[]);
 int nii_otsu(int* H, int nBin, int mode, int *dark, int *mid, int *bright);
 float vertexDisplacement(float x, float y, float z, mat44 m, mat44 m2);
 in_hdr set_input_hdr(nifti_image * nim);

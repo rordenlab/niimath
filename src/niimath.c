@@ -44,7 +44,6 @@
 	#include <stdbool.h>
 	#include "meshtypes.h"
 	#include "meshify.h"
-	#include "quadric.h"
 	#ifdef _MSC_VER
 		#include <io.h>
 		#define access _access
@@ -91,7 +90,7 @@
 	#define kLicense " BSD"
 #endif
 
-#define kMTHdate "v1.0.20261126"
+#define kMTHdate "v1.0.20261215"
 /* The version string ENDS in " BSD" or " GPL" -- README and AGENTS.md both document that, and
    release_smoke.py's copyleft check keys on it. Any future qualifier goes BEFORE kLicense so
    the overall-binary licence stays the last word. */
@@ -99,172 +98,11 @@
 
 #ifdef NII2MESH
 
-bool isMz3(const char *fnm) {
-	char basenm[768], ext[768] = "";
-	strcpy(basenm, fnm);
-	strip_ext(basenm); // ~/file.nii -> ~/file
-	if (strlen(fnm) > strlen(basenm))
-		strcpy(ext, fnm + strlen(basenm));
-	return strstr(ext, ".mz3");
-}
-
-void read_mz3(const char* filename, vec3d **verts, vec3i **tris, int* nvert, int* ntri) {
-	#ifdef _MSC_VER
-		#pragma pack(2)
-			struct mz3hdr {
-				uint16_t SIGNATURE, ATTR;
-				uint32_t NFACE, NVERT, NSKIP;
-			};
-		#pragma pack()
-	#else
-		struct __attribute__((__packed__)) mz3hdr {
-			uint16_t SIGNATURE, ATTR;
-			uint32_t NFACE, NVERT, NSKIP;
-		};
-	#endif
-	if( access( filename, F_OK ) != 0 ) {
-		printf("Unable to find a mz3 named %s\n", filename);
-		exit(EXIT_FAILURE);
-	}
-	FILE *fp = fopen(filename,"rb");
-	struct mz3hdr h;
-	size_t bytes_read = fread(&h, sizeof(struct mz3hdr), 1, fp);
-	if (bytes_read <= 0) {
-		printf("Unable to read %s\n", filename);
-		exit(EXIT_FAILURE);
-	}
-	uint16_t sig = 23117;
-	#ifdef HAVE_ZLIB
-	if (sig != h.SIGNATURE) {
-		fclose(fp);
-		gzFile fgz = gzopen(filename, "r");
-		if (! fgz) {
-			printf("gzopen error %s\n", filename);
-			exit(EXIT_FAILURE);
-		}
-		int bytes_read = gzread(fgz, &h, sizeof(struct mz3hdr));
-		if (sig != h.SIGNATURE) {
-			gzclose(fgz);
-			printf("Unable to read compressed mz3 %s\n", filename);
-			exit(EXIT_FAILURE);
-		}
-		*ntri = (int) h.NFACE;
-		*nvert = (int) h.NVERT;
-		uint32_t skip = h.NSKIP;
-		if (skip > 0) {
-			#define GZSKIP_BUFSIZE 4096
-				unsigned char buf[GZSKIP_BUFSIZE];
-				uint32_t remaining = skip;
-				while (remaining > 0) {
-						size_t n = (remaining > GZSKIP_BUFSIZE) ? GZSKIP_BUFSIZE : remaining;
-						int br = gzread(fgz, buf, (unsigned int)n);
-						if (br <= 0) {
-								printf("Unable to skip %u bytes in compressed file %s\n", skip, filename);
-								exit(EXIT_FAILURE);
-						}
-						remaining -= br;
-				}
-		}
-		uint32_t tribytes = h.NFACE * sizeof(vec3i);
-		*tris = (vec3i *) malloc(tribytes);
-		void * imgRaw = (void *) *tris;
-		bytes_read = gzread(fgz, imgRaw, tribytes);
-		if (bytes_read <= 0) {
-			printf("Unable to read compressed triangles %s\n", filename);
-			exit(EXIT_FAILURE);
-		}
-		uint32_t vertbytes32 = h.NVERT * 3 * sizeof(float);
-		float * verts32 = (float *) malloc(vertbytes32);
-		bytes_read = gzread(fgz, verts32, vertbytes32);
-		if (bytes_read <= 0) {
-			printf("Unable to read vertices %s\n", filename);
-			exit(EXIT_FAILURE);
-		}
-		*verts = (vec3d *) malloc(h.NVERT * sizeof(vec3d));
-		vec3d *vs = *verts;
-		int j = 0;
-		for (int i = 0; i < h.NVERT; i++) {
-			vec3d v;
-			v.x = verts32[j++];
-			v.y = verts32[j++];
-			v.z = verts32[j++];
-			vs[i] = v;
-		}
-		free(verts32);
-		gzclose(fgz);
-		return;
-	}
-	#endif
-	if (sig != h.SIGNATURE) {
-		fclose(fp);
-		printf("Unable to read mz3 (unable to read gz compressed) %s\n", filename);
-		exit(EXIT_FAILURE);
-	}
-	*ntri = (int) h.NFACE;
-	*nvert = (int) h.NVERT;
-	uint32_t skip = h.NSKIP;
-	fseek(fp, (int)(sizeof(struct mz3hdr) + skip), SEEK_SET);
-	uint32_t tribytes = h.NFACE * sizeof(vec3i);
-	*tris = (vec3i *) malloc(tribytes);
-	void * imgRaw = (void *) *tris;
-	bytes_read = fread(imgRaw, tribytes, 1, fp);
-	if (bytes_read <= 0) {
-		printf("Unable to read triangles %s\n", filename);
-		exit(EXIT_FAILURE);
-	}
-	uint32_t vertbytes32 = h.NVERT * 3 * sizeof(float);
-	float * verts32 = (float *) malloc(vertbytes32);
-	bytes_read = fread(verts32, vertbytes32, 1, fp);
-	if (bytes_read <= 0) {
-		printf("Unable to read vertices %s\n", filename);
-		exit(EXIT_FAILURE);
-	}
-	*verts = (vec3d *) malloc(h.NVERT * sizeof(vec3d));
-	vec3d *vs = *verts;
-	int j = 0;
-	for (int i = 0; i < h.NVERT; i++) {
-		vec3d v;
-		v.x = verts32[j++];
-		v.y = verts32[j++];
-		v.z = verts32[j++];
-		vs[i] = v;
-	}
-	free(verts32);
-	fclose(fp);
-}
-
-int simplify_mz3(const char * innm, const char * outnm, float reduceFraction, int postSmooth, bool verbose, int quality, int newSimplify) {
-	vec3d *pts = NULL;
-	vec3i *tris = NULL;
-	int ntri, npt;
-	read_mz3(innm, &pts, &tris, &npt, &ntri);
-	if (verbose) mesh_report(tris, pts, ntri, npt, "mesh check (input)");
-	if (postSmooth > 0) {
-		laplacian_smoothHC(pts, tris, npt, ntri, 0.1, 0.5, postSmooth, true, (quality > 1));
-		if (verbose) mesh_report(tris, pts, ntri, npt, "mesh check (smoothed)");
-	}
-	if (reduceFraction < 1.0) {
-		int startVert = npt;
-		int startTri = ntri;
-		int target_count = round((float)ntri * reduceFraction);
-		double startTime = clockMsec();
-		mesh_simplify(&pts, &tris, &npt, &ntri, target_count, quality, newSimplify, verbose);
-		if (verbose) {
-			printf("simplify vertices %d->%d triangles %d->%d (r = %g): %ld ms\n", startVert, npt, startTri, ntri, (float)ntri / (float) startTri, timediff(startTime, clockMsec()));
-			mesh_report(tris, pts, ntri, npt, "mesh check (simplified)");
-		}
-	}
-	save_mesh(outnm, tris, pts, ntri, npt, (quality > 0));
-	free(tris);
-	free(pts);
-	return EXIT_SUCCESS;
-}
-
 int mainMz3(int argc,char **argv) {
-	int quality = 2;
-	int newSimplify = 0, postSmooth = 0;
-	float reduceFraction = 0.25;
-	bool verbose = true;
+	MeshOpts o = {0};
+	o.reduceFraction = 0.25;
+	o.quality = 2;
+	o.verbose = true;
 	// A mesh has no output datatype, but callers that wrap niimath generically (the JavaScript
 	// package appends "-odt <type>" to every command) can still supply one: ignore a trailing pair
 	// so the output name is found, rather than saving to a file named after the datatype.
@@ -275,30 +113,12 @@ int mainMz3(int argc,char **argv) {
 		fprintf(stderr,"Mesh input requires an output name: 'niimath in.mz3 -r 0.5 out.stl'\n");
 		return(EXIT_FAILURE);
 	}
-	if (argc > 3) {
-		for (int i=2;i<out;i++) {
-			if (strcmp(argv[i],"-n") == 0) {
-				newSimplify = atoi(argv[i+1]);
-				#ifndef HAVE_QUADRIC2
-				if (newSimplify) { fprintf(stderr, "-n 1 needs a build with the half-edge simplifier (Q2=1 make / -DENABLE_QUADRIC2=ON)\n"); return EXIT_FAILURE; }
-				#endif
-			}
-			if (strcmp(argv[i],"-q") == 0)
-				quality = atoi(argv[i+1]);
-			if (strcmp(argv[i],"-r") == 0)
-				reduceFraction = atof(argv[i+1]);
-			if (strcmp(argv[i],"-s") == 0)
-				postSmooth = atoi(argv[i+1]);
-			if (strcmp(argv[i],"-v") == 0)
-				verbose = atoi(argv[i+1]);
-		}
-	}
-	if ((reduceFraction <= 0.0) || (reduceFraction > 1.0)) {
-		fprintf(stderr,"Mesh reduction factor should be > 0 and <= 1 (1 = no simplification).\n");
-		return(EXIT_FAILURE);
-	}
-	return simplify_mz3(argv[1], argv[out], reduceFraction, postSmooth, verbose, quality, newSimplify);
+	for (int i = 2; i < out; i++)
+		if (mesh_parse_opt(&o, argv[i], argv[i+1]) < 0)
+			return EXIT_FAILURE;
+	return mesh_file(argv[1], argv[out], &o);
 }
+
 #endif // NII2MESH
 
 #ifndef __EMSCRIPTEN__

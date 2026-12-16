@@ -4146,14 +4146,18 @@ def write_mz3(path: Path, tris, verts) -> None:
     path.write_bytes(blob)
 
 
-def read_mz3_verts(path: Path) -> list:
-    """Vertices of an mz3 (gzipped or not), as (x, y, z) tuples."""
+def read_mz3(path: Path) -> tuple:
+    """Faces (flat int list) and vertices ((x, y, z) tuples) of an mz3, gzipped or not."""
     b = path.read_bytes()
     if b[:2] == b"\x1f\x8b":
         b = gzip.decompress(b)
     _magic, _attr, nface, nvert, nskip = struct.unpack("<HHIII", b[:16])
     o = 16 + nskip + nface * 12
-    return [struct.unpack_from("<3f", b, o + 12 * i) for i in range(nvert)]
+    return list(struct.unpack_from(f"<{3 * nface}i", b, 16 + nskip)), [struct.unpack_from("<3f", b, o + 12 * i) for i in range(nvert)]
+
+
+def read_mz3_verts(path: Path) -> list:
+    return read_mz3(path)[1]
 
 
 def mesh_report_line(result, label: str) -> dict:
@@ -4189,6 +4193,13 @@ def exercise_mesh_report(exe: str, tmp: Path, help_text: str) -> None:
         "crossing": ([(0, 1, 2), (3, 4, 5)],
                      [(-1, 0, -1), (1, 0, -1), (0, 0, 1), (0, -1, 0), (0, 1, 0), (0, 0, 2)],
                      dict(self_intersecting=2)),
+        # sharing vertex 0 yet crossing away from it (edge 1-2 pierces the flat face): skipping every
+        # vertex-sharing pair hid these, in the report and in the -q 2 guard
+        "crossing_shared": ([(0, 1, 2), (0, 3, 4)], [(0, 0, 0), (1, 1, -1), (1, 1, 1), (3, 0, 0), (0, 3, 0)],
+                            dict(self_intersecting=2)),
+        # sharing vertex 0 and opposite edges cross at their midpoints: interior segment intersection
+        "crossing_shared_edge": ([(0, 1, 2), (0, 3, 4)], [(0, 0, 0), (1, 0, -1), (1, 0, 1), (1, -1, 0), (1, 1, 0)],
+                                 dict(self_intersecting=2)),
     }
     for name, (tris, verts, expect) in cases.items():
         src = tmp / f"mesh_{name}.mz3"
@@ -4199,6 +4210,75 @@ def exercise_mesh_report(exe: str, tmp: Path, help_text: str) -> None:
             got = rep[key]
             if got != want:
                 raise AssertionError(f"mesh report on '{name}': {key}={got:g}, expected {want}")
+    # reduction must not flatten the tetrahedron into one face twice (opposite winding = a hole)
+    faces = read_mz3(tmp / "mesh_closed_out.mz3")[0]
+    if len({tuple(sorted(faces[i:i + 3])) for i in range(0, len(faces), 3)}) != 4:
+        raise AssertionError(f"the tetrahedron must keep four distinct faces, got {faces}")
+    # mesh input: duplicate cleanup must keep closed shells, consistent winding, and compact unused verts
+    dup_cases = [
+        ("dup_2plus1", tet_f + [(1, 2, 3), (1, 3, 2)], tet_v, 4),
+        ("dup_revfirst", [(1, 3, 2)] + tet_f, tet_v, 4),
+        # reordered doubled shell: mixed windings first must still propagate consistent orientation
+        ("dup_shell_mix", [tet_f[0], (tet_f[1][0], tet_f[1][2], tet_f[1][1]), tet_f[2],
+                           (tet_f[3][0], tet_f[3][2], tet_f[3][1]),
+                           (tet_f[0][0], tet_f[0][2], tet_f[0][1]), tet_f[1],
+                           (tet_f[2][0], tet_f[2][2], tet_f[2][1]), tet_f[3]], tet_v, 4),
+        # two adjacent floating opposite-winding pairs (a pancake): must drop whole, opening 0 holes
+        ("dup_pancake", tet_f + [(4, 5, 6), (4, 6, 5), (5, 7, 6), (5, 6, 7)],
+         tet_v + [(5, 0, 0), (6, 0, 0), (5, 1, 0), (6, 1, 0)], 4),
+    ]
+    for name, dtris, dverts, want_v in dup_cases:
+        src = tmp / f"mesh_{name}.mz3"
+        outp = tmp / f"mesh_{name}_out.mz3"
+        write_mz3(src, dtris, [tuple(float(c) for c in v) for v in dverts])
+        r = run_niimath(exe, [str(src), "-r", "1", str(outp)])
+        if r.returncode != 0:
+            raise AssertionError(f"duplicate cleanup failed on {name}:\n" + r.stdout + r.stderr)
+        r2 = run_niimath(exe, [str(outp), "-r", "1", "-v", "1", str(tmp / f"mesh_{name}_chk.mz3")])
+        rep = mesh_report_line(r2, "input")
+        if rep["F"] != 4 or rep["V"] != want_v or rep["holes"] != 0 or rep["genus"] != 0:
+            raise AssertionError(f"duplicate cleanup broke {name}: {rep}")
+        f = read_mz3(outp)[0]
+        got_tris = {(f[i], f[i + 1], f[i + 2]) for i in range(0, len(f), 3)}
+        # every directed edge (a,b) must be paired with (b,a) for consistent manifold orientation
+        edges = [(a, b) for a, b, c in got_tris] + [(b, c) for a, b, c in got_tris] + [(c, a) for a, b, c in got_tris]
+        if any((b, a) not in edges for a, b in edges):
+            raise AssertionError(f"duplicate cleanup reversed a face on {name}: {got_tris}")
+    # two closed shells sharing an edge (0-1), second shell doubled: both shells must survive (8 faces)
+    tet2_f = [(0, 1, 4), (0, 5, 1), (1, 4, 5), (0, 4, 5)]
+    tet2_v = tet_v + [(0, -1, 0), (0, 0, -1)]
+    src = tmp / "mesh_dup_shared_edge.mz3"
+    outp = tmp / "mesh_dup_shared_edge_out.mz3"
+    write_mz3(src, tet_f + tet2_f + [(a, c, b) for a, b, c in tet2_f], [tuple(float(c) for c in v) for v in tet2_v])
+    r = run_niimath(exe, [str(src), "-r", "1", str(outp)])
+    if r.returncode != 0 or len(read_mz3(outp)[0]) != 24:
+        raise AssertionError("duplicate cleanup deleted a doubled shell sharing an edge:\n" + r.stdout + r.stderr)
+    # partial duplication: shell + one reversed shell face + doubled attached triangle -> only 4 shell faces survive
+    src = tmp / "mesh_dup_attached_partial.mz3"
+    outp = tmp / "mesh_dup_attached_partial_out.mz3"
+    write_mz3(src, tet_f + [(0, 1, 2), (0, 1, 4), (0, 4, 1)],
+              [tuple(float(c) for c in v) for v in tet_v + [(0, -1, 0)]])
+    r = run_niimath(exe, [str(src), "-r", "1", str(outp)])
+    f = read_mz3(outp)[0] if r.returncode == 0 else []
+    if len(f) != 12 or {tuple(sorted(f[i:i + 3])) for i in range(0, len(f), 3)} != {tuple(sorted(t)) for t in tet_f}:
+        raise AssertionError(f"partial duplication retained attached doubled triangle: {f}")
+    # one open triangle under default reduction: the simplifier deleted it and wrote an empty mesh
+    # that the reader then rejected
+    write_mz3(tmp / "mesh_tri1.mz3", [(0, 1, 2)], [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+    r = run_niimath(exe, [str(tmp / "mesh_tri1.mz3"), str(tmp / "mesh_tri1_out.mz3")])
+    if r.returncode != 0 or len(read_mz3(tmp / "mesh_tri1_out.mz3")[0]) != 3:
+        raise AssertionError("reduction must not delete the last face of a component:\n" + r.stdout + r.stderr)
+    # OFF faces are "3 i j k", zero-based; JSON must parse (it had a trailing comma per array)
+    for ext in ("off", "json"):
+        outp = tmp / f"mesh_closed.{ext}"
+        r = run_niimath(exe, [str(tmp / "mesh_closed.mz3"), "-r", "1", str(outp)])
+        if r.returncode != 0:
+            raise AssertionError(f"{ext} writer failed:\n" + r.stdout + r.stderr)
+        text = outp.read_text()
+        ok = text and (json.loads(text)["MeshTri3"][0] == [1, 3, 2] if ext == "json"
+                       else text.splitlines()[-4:] == ["3 0 2 1", "3 0 1 3", "3 0 3 2", "3 1 2 3"])
+        if not ok:
+            raise AssertionError(f"{ext} writer output is not a valid {ext} file:\n{text}")
     # the crossing pair must NOT count when the triangles share a vertex (adjacent, not crossing)
     src = tmp / "mesh_adjacent.mz3"
     write_mz3(src, [(0, 1, 2), (0, 3, 4)], [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)])
@@ -4282,6 +4362,56 @@ def exercise_mesh_report(exe: str, tmp: Path, help_text: str) -> None:
     r = run_niimath(exe, [str(tmp / "mesh_nan.mz3"), "-r", "1", "-v", "1", str(tmp / "mesh_nan_out.mz3")])
     if r.returncode != 0 or mesh_report_line(r, "input")["self_intersecting"] is not None:
         raise AssertionError("a NaN vertex must report self_intersecting=n/a:\n" + r.stdout + r.stderr)
+    # hostile mz3 headers and faces (a security report against nii2mesh, same reader): a vertex
+    # count whose byte size wraps 32 bits, and a face naming a missing vertex.
+    # Each must be refused before any buffer is sized or indexed.
+    tri3 = struct.pack("<3i", 0, 1, 2) + struct.pack("<9f", 0, 0, 0, 1, 0, 0, 0, 1, 0)
+    hostile = {
+        "wrap": struct.pack("<HHIII", 0x5A4D, 3, 1, 357913942, 0) + tri3,
+        "index": struct.pack("<HHIII", 0x5A4D, 3, 1, 3, 0) + struct.pack("<3i", 0, 1, 4) + tri3[12:],
+    }
+    for name, blob in hostile.items():
+        (tmp / f"mesh_hostile_{name}.mz3").write_bytes(blob)
+        r = run_niimath(exe, [str(tmp / f"mesh_hostile_{name}.mz3"), "-r", "0.5", str(tmp / f"mesh_hostile_{name}_out.mz3")])
+        if r.returncode != 1:
+            raise AssertionError(f"hostile mz3 ({name}) must exit 1, got {r.returncode}:\n" + r.stdout + r.stderr)
+    # NaN voxels: a NaN cube corner made marching cubes emit vertex index -1
+    n = 12
+    vol = [float("nan") if (x * 7 + y * 3 + z) % 9 == 0 else (100.0 if max(abs(x - 6), abs(y - 6), abs(z - 6)) < 4 else 0.0)
+           for z in range(n) for y in range(n) for x in range(n)]
+    write_float32_nifti(tmp / "mesh_nanvol.nii", (n, n, n), vol)
+    r = run_niimath(exe, [str(tmp / "mesh_nanvol.nii"), "-mesh", "-i", "50", "-p", "0", "-l", "0", "-r", "1", "-v", "0", str(tmp / "mesh_nanvol.mz3")])
+    faces, verts = read_mz3(tmp / "mesh_nanvol.mz3") if r.returncode == 0 else ([], [])
+    if not faces or not all(0 <= i < len(verts) for i in faces) or not all(math.isfinite(c) for v in verts for c in v):
+        raise AssertionError("a NaN volume must mesh to valid indices and finite vertices:\n" + r.stdout + r.stderr)
+    # no sform and no qform: vertices come from pixdim, not from an all-zero sto_xyz (every vertex on the origin)
+    blob = bytearray((tmp / "mesh_nanvol.nii").read_bytes())
+    struct.pack_into("<hh", blob, 252, 0, 0)
+    (tmp / "mesh_noxform.nii").write_bytes(bytes(blob))
+    r = run_niimath(exe, [str(tmp / "mesh_noxform.nii"), "-mesh", "-i", "50", "-r", "1", "-v", "0", str(tmp / "mesh_noxform.mz3")])
+    xs = [v[0] for v in read_mz3_verts(tmp / "mesh_noxform.mz3")] if r.returncode == 0 else [0.0]
+    if max(xs) - min(xs) < 5.0:
+        raise AssertionError("a header without sform/qform must mesh in voxel units, not collapse to the origin:\n" + r.stdout + r.stderr)
+    # a block touching the image boundary, on a background of 100: the boundary clamp was
+    # 0.75 * (min + isolevel), above the isolevel once min > 0, and the surface opened there
+    n = 8
+    write_float32_nifti(tmp / "mesh_offset.nii", (n, n, n),
+                        [110.0 if x < 3 and 2 <= y < 6 and 2 <= z < 6 else 100.0 for z in range(n) for y in range(n) for x in range(n)])
+    r = run_niimath(exe, [str(tmp / "mesh_offset.nii"), "-mesh", "-i", "105", "-p", "0", "-l", "0", "-r", "1", "-v", "1", str(tmp / "mesh_offset.mz3")])
+    if r.returncode != 0 or mesh_report_line(r, "marching cubes")["holes"] != 0:
+        raise AssertionError("a surface touching the image edge must stay closed with an intensity offset:\n" + r.stdout + r.stderr)
+    # atlas names sharing their first 31 bytes: the ".k<id>" suffix was truncated, one file overwrote the other
+    write_float32_nifti(tmp / "mesh_atlas.nii", (n, n, n),
+                        [float(1 + (x >= 4)) if 1 <= y < 7 and 1 <= z < 7 and 1 <= x < 7 else 0.0 for z in range(n) for y in range(n) for x in range(n)])
+    (tmp / "mesh_atlas.txt").write_text("1;" + "x" * 40 + "A\n2;" + "x" * 40 + "B\n")
+    r = run_niimath(exe, [str(tmp / "mesh_atlas.nii"), "-mesh", "-a", str(tmp / "mesh_atlas.txt"), "-r", "1", "-v", "0", str(tmp / "atl_.mz3")])
+    if r.returncode != 0 or len(list(tmp.glob("atl_*.mz3"))) != 2:
+        raise AssertionError("two atlas labels must write two meshes:\n" + r.stdout + r.stderr)
+    # each label is meshed in its own cropped box; the sform offset must follow (blocks centre on x=2 and x=5)
+    for k, cx in ((1, 2.0), (2, 5.0)):
+        xs = [v[0] for v in read_mz3_verts(next(tmp.glob(f"atl_*.k{k}.mz3")))]
+        if abs(sum(xs) / len(xs) - cx) > 0.5:
+            raise AssertionError(f"atlas label {k} mesh is misplaced: mean x {sum(xs) / len(xs)}, want {cx}")
     # smoothing guard: a sheet with a tent over a flat sheet 0.005 below.  HC smoothing pulls the
     # tent's second ring BELOW the plane (measured: -0.0088 after 10 iterations), through the
     # lower sheet.  -q 1 must show the crossings, -q 2 none -- while still having smoothed the tent.
@@ -4330,6 +4460,12 @@ def exercise_odt_scaled(exe: str, tmp: Path) -> None:
         raw = list(struct.unpack_from(f"<{n}{fmt}", blob, off))
         return raw, sl, it, dt
 
+    # NIfTI: scl_slope 0 means unscaled, so scl_inter is ignored too (niimath once added it)
+    unscaled = tmp / "odt_slope0.nii"
+    write_float32_nifti(unscaled, dims, vals, scl_slope=0.0, scl_inter=20.0)
+    require_success(run_niimath(exe, [str(unscaled), "-gz", "0", str(tmp / "odt_slope0_out.nii")]), "scl_slope 0")
+    if read_float32_nifti(tmp / "odt_slope0_out.nii") != read_float32_nifti(src):
+        raise AssertionError("scl_slope 0: scl_inter must be ignored")
     vmax = max(vals)
     out = tmp / "odt_char_plus.nii"
     require_success(run_niimath(exe, [str(src), "-gz", "0", str(out), "-odt", "char+"]), "-odt char+")

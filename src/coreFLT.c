@@ -9081,18 +9081,8 @@ int main64(int argc, char *argv[]) {
 			mode = abs(mode);
 			ok = nifti_otsu(nim, mode, zeroFill);
 		} else if (!strcmp(argv[ac], "-mesh")) {
-			flt darkThresh, midThresh, brightThresh;
-			flt *f32 = (flt *)nim->data;
-			flt mx = -INFINITY;
-			for (size_t i = 0; i < nim->nvox; i++) {
-				if (isnanx(f32[i]))
-					continue;
-				mx = fmax(f32[i], mx);
-			}
-			if (otsu_thresholds(nim, 5, &darkThresh, &midThresh, &brightThresh, NULL))
-				goto fail;
 			ac++;
-			ok = nifti_mesh(nim, darkThresh, midThresh, brightThresh, mx, ac, argc + 1, argv);
+			ok = nifti_mesh(nim, ac, argc + 1, argv);
 			nifti_image_free(nim);
 			return ok;
 #ifdef NII2MESH

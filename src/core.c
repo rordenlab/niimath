@@ -12,7 +12,6 @@
 
 #ifdef NII2MESH
 	#include "meshify.h"
-	#include "quadric.h"
 #endif
 
 #if defined(_OPENMP) //compile with 'OMP=1 make -j'
@@ -523,8 +522,10 @@ int nifti_image_change_datatype(nifti_image *nim, int dt, in_hdr *ihdr) {
 		return 0; //no change!
 	if (nim->nvox < 1)
 		return -1;
-	if (nim->scl_slope == 0.0f)
+	if (nim->scl_slope == 0.0f) { // NIfTI: slope 0 means unscaled, so the intercept is ignored too
 		nim->scl_slope = 1.0;
+		nim->scl_inter = 0.0;
+	}
 	float scl = nim->scl_slope;
 	float inter = nim->scl_inter;
 	//if (ihdr->datatype == dt) { //saving BACK to original format, e.g. int16 converted to float32 for calculations and saved back to int16
@@ -1087,201 +1088,53 @@ int *make_kernel_sphere(nifti_image *nim, int *nkernel, double mm) {
 	return kernel;
 }
 
-#ifdef NII2MESH
-int nii2mesh (float * img, nifti_image * nim, int originalMC, float isolevel, float reduceFraction, int preSmooth, bool onlyLargest, bool fillBubbles, int postSmooth, bool verbose, char * outnm, int quality, int newSimplify) {
-	vec3d *pts = NULL;
-	vec3i *tris = NULL;
-	int ntri, npt;
+int nifti_mesh(nifti_image * nim, int arg, int argc, char *argv[]) {
+	#ifdef NII2MESH
 	if (nim->datatype != DT_FLOAT32) {
 		printfx("'-dt double' does not support mesh\n" );
 		return EXIT_FAILURE;
 	}
-	short dim[3] = {(short)nim->nx, (short)nim->ny, (short)nim->nz};
-	if (meshify(img, dim, originalMC, isolevel, &tris, &pts, &ntri, &npt, preSmooth, onlyLargest, fillBubbles, verbose) != EXIT_SUCCESS)
-		return EXIT_FAILURE;
-	float srow_x[4] = {(float)nim->sto_xyz.m[0][0], (float)nim->sto_xyz.m[0][1], (float)nim->sto_xyz.m[0][2], (float)nim->sto_xyz.m[0][3]} ;
-	float srow_y[4] = {(float)nim->sto_xyz.m[1][0], (float)nim->sto_xyz.m[1][1], (float)nim->sto_xyz.m[1][2], (float)nim->sto_xyz.m[1][3]} ;
-	float srow_z[4] = {(float)nim->sto_xyz.m[2][0], (float)nim->sto_xyz.m[2][1], (float)nim->sto_xyz.m[2][2], (float)nim->sto_xyz.m[2][3]} ;
-	apply_sform(tris, pts, ntri, npt, srow_x, srow_y, srow_z);
-	if (verbose) mesh_report(tris, pts, ntri, npt, "mesh check (marching cubes)");
-	double startTime = clockMsec();
-	if (postSmooth > 0) {
-		laplacian_smoothHC(pts, tris, npt, ntri, 0.1, 0.5, postSmooth, true, (quality > 1));
-		if (verbose) {
-			printfx("post-smooth: %ld ms\n", timediff(startTime, clockMsec()));
-			mesh_report(tris, pts, ntri, npt, "mesh check (smoothed)");
-		}
-		startTime = clockMsec();
-	}
-	if (reduceFraction < 1.0) {   /* -r 1 means untouched; the lossless finish rides -q 2 inside the simplification */
-		int startVert = npt;
-		int startTri = ntri;
-		int target_count = round((float)ntri * reduceFraction);
-		mesh_simplify(&pts, &tris, &npt, &ntri, target_count, quality, newSimplify, verbose);
-		if (verbose) {
-			printfx("simplify vertices %d->%d triangles %d->%d (r = %g): %ld ms\n", startVert, npt, startTri, ntri, (float)ntri / (float) startTri, timediff(startTime, clockMsec()));
-			mesh_report(tris, pts, ntri, npt, "mesh check (simplified)");
-		}
-		startTime = clockMsec();
-	}
-	save_mesh(outnm, tris, pts, ntri, npt, (quality > 0));
-	if (verbose)
-		printfx("save to disk: %ld ms\n", timediff(startTime, clockMsec()));
-	free(tris);
-	free(pts);
-	return EXIT_SUCCESS;
-}
-#endif
-
-int nifti_mesh(nifti_image * nim, float darkThresh, float midThresh, float brightThresh, float imgMax, int arg, int argc, char *argv[]) {
-	#ifdef NII2MESH
-	#define mxStr 1024
-	float isolevel = midThresh;
-	float reduceFraction = 0.25;
-	int preSmooth = true;
-	bool onlyLargest = true;
-	bool fillBubbles = false;
-	int postSmooth = 0;
-	int originalMC = 0;
-	int quality = 2;
-	int newSimplify = 0;
-	bool verbose = true;
-	char atlasFilename[mxStr] = "";
-	for (int i=arg;i<argc;i++) {
+	MeshOpts o = {0};
+	o.reduceFraction = 0.25;
+	o.preSmooth = true;
+	o.onlyLargest = true;
+	o.quality = 2;
+	o.verbose = true;
+	const char *atlasFilename = NULL, *iso = "m";
+	for (int i=arg;i<argc-1;i++) { // argv[argc-1] is the output name
 		if (strcmp(argv[i],"-a") == 0)
-			strcpy(atlasFilename, argv[i+1]);
-		if (strcmp(argv[i],"-b") == 0)
-			fillBubbles = atoi(argv[i+1]);
-		if (strcmp(argv[i],"-i") == 0) {
-			if (strlen(argv[i+1]) < 1) continue;
-			if (toupper(argv[i+1][0]) == 'D')
-				isolevel = darkThresh;
-			else if (toupper(argv[i+1][0]) == 'M')
-				isolevel = midThresh;
-			else if (toupper(argv[i+1][0]) == 'B')
-				isolevel = brightThresh;
-			else
-				isolevel = atof(argv[i+1]);
-		}
-		if (strcmp(argv[i],"-l") == 0)
-			onlyLargest = atoi(argv[i+1]);
-		if (strcmp(argv[i],"-n") == 0) {
-			newSimplify = atoi(argv[i+1]);
-			#ifndef HAVE_QUADRIC2
-			if (newSimplify) { printfx("-mesh -n 1 needs a build with the half-edge simplifier (Q2=1 make / -DENABLE_QUADRIC2=ON)\n"); return EXIT_FAILURE; }
-			#endif
-		}
-		if (strcmp(argv[i],"-o") == 0)
-			originalMC = atoi(argv[i+1]);
-		if (strcmp(argv[i],"-p") == 0)
-			preSmooth = atoi(argv[i+1]);
-		if (strcmp(argv[i],"-q") == 0)
-			quality = atoi(argv[i+1]);
-		if (strcmp(argv[i],"-s") == 0)
-			postSmooth = atoi(argv[i+1]);
-		if (strcmp(argv[i],"-r") == 0)
-			reduceFraction = atof(argv[i+1]);
-		if (strcmp(argv[i],"-v") == 0)
-			verbose = atoi(argv[i+1]);
-	}
-	if (verbose)
-		printfx("bubbles=%d isolevel=%g preSmooth=%d quality=%d smooth=%d reduction=%g verbose=%d\n",
-			fillBubbles, isolevel, preSmooth, quality, postSmooth, reduceFraction, verbose);
-	if (strlen(atlasFilename) > 0) {
-		int nLabel = trunc(imgMax);
-		int nvox = (nim->nx * nim->ny * nim->nz);
-		float * img = (float *)nim->data;
-		onlyLargest = false;
-		if (imgMax < 1.0) {
-			printfx("intensity range not consistent with an indexed atlas (maximum intensity %g)\n", imgMax);
-			exit(EXIT_FAILURE);
-		}
-		char basenm[mxStr], ext[mxStr] = "";
-		#define kLabelStrLen 32
-		typedef struct  {
-			char str[kLabelStrLen];
-		} tstr;
-		tstr *atlasLabels = (tstr *) malloc((nLabel+1) * sizeof(tstr));
-		//We need to use a struct to support MSVC C90, with gcc and clang:
-		//  char atlasLabels[nLabel+1][kLabelStrLen];
-		for (int i = 0; i <= nLabel; i++)
-			snprintf (atlasLabels[i].str, kLabelStrLen-1, "%d", i);
-		if (strcmp("1", atlasFilename) != 0) {
-			FILE *fp = fopen(atlasFilename,"rt");
-			if (fp == NULL) {
-				printfx("Unable to find atlas names '%s'\n", atlasFilename);
-			} else {
-				char str[mxStr], s[mxStr];
-				while(fgets(str, mxStr, fp)) {
-					strncpy(s, strtok(str,";"), mxStr);
-					int i = atoi(s);
-					if ((i < 0) || (i > nLabel)) continue;
-					strncpy(s, strtok(NULL,";"), mxStr);
-					int len = snprintf (atlasLabels[i].str, kLabelStrLen-1, "%s.k%d", s, i);
-					if (len < 0) exit(EXIT_FAILURE);
-					//remove illegal characters, e.g. 'PACo/Pir' -> 'PACo-Pir'
-					if (len < 1) continue;
-					for (int j = 0; j < len; j++)
-						if ((atlasLabels[i].str[j] < 1) || (atlasLabels[i].str[j] == ' ') || (atlasLabels[i].str[j] == ',') || (atlasLabels[i].str[j] == '/') || (atlasLabels[i].str[j] == '\\') || (atlasLabels[i].str[j] == '%') || (atlasLabels[i].str[j] == '*') || (atlasLabels[i].str[j] == 9) || (atlasLabels[i].str[j] == 10) || (atlasLabels[i].str[j] == 11) || (atlasLabels[i].str[j] == 13))
-							atlasLabels[i].str[j] = '-';
-				}
-				fclose(fp);
-			}
-		}
-		//next, parse name and extension for output files
-		strcpy(basenm, argv[argc-1]);
-		strip_ext(basenm); // ~/file.nii -> ~/file
-		if (strlen(argv[argc-1]) > strlen(basenm))
-			strcpy(ext, argv[argc-1] + strlen(basenm));
-		#if defined(_OPENMP) //compile with 'OMP=1 make -j'
-			int maxNumThreads = omp_get_max_threads();
-			printfx("Using %d threads\n", maxNumThreads);
-			omp_set_num_threads(maxNumThreads);
-		#endif
-		int partial_OK, nOK;
-		#pragma omp parallel private(partial_OK) shared(nOK)
-		{
-			partial_OK = 0;
-			nOK = 0;
-			#pragma omp for
-			for (int i = 1; i <= nLabel; i++) {
-				printfx("%d/%d\n", i, nLabel);
-				float * imgbinary = (float *) malloc(nvox*sizeof(float));
-				int n1 = 0;
-				float lo = i - 0.5;
-				float hi = i + 0.5;
-				for (int j = 0; j < nvox; j++) {
-					int n = 0;
-					if ((img[j] > lo) && (img[j] < hi))
-						n = 1;
-					imgbinary[j] = n;
-					n1 += n;
-				}
-				if (n1 == 0) {
-					printfx("Skipping %d: no voxels with this intensity\n", i);
-					continue;
-				}
-				char outnm[mxStr];
-				if (snprintf(outnm,sizeof(outnm),"%s%s%s", basenm, atlasLabels[i].str, ext) < 0) exit(EXIT_FAILURE);
-				int reti = nii2mesh(imgbinary, nim, originalMC, 0.5, reduceFraction, preSmooth, onlyLargest, fillBubbles, postSmooth, verbose, outnm, quality, newSimplify);
-				if (reti == EXIT_SUCCESS)
-					partial_OK ++;
-				free(imgbinary);
-			} //for nLabel
-			#pragma omp critical
-			{
-				nOK += partial_OK;
-			}
-		}
-		free(atlasLabels);
-		printfx("Converted %d regions of interest\n", nOK);
-		if (nOK == 0)
+			atlasFilename = argv[i+1];
+		else if (strcmp(argv[i],"-i") == 0)
+			iso = argv[i+1];
+		else if (mesh_parse_opt(&o, argv[i], argv[i+1]) < 0)
 			return EXIT_FAILURE;
-		return EXIT_SUCCESS;
-	} else {
-		float * img = (float *)nim->data;
-		return nii2mesh (img, nim, originalMC, isolevel, reduceFraction, preSmooth,onlyLargest, fillBubbles, postSmooth, verbose, argv[argc-1], quality, newSimplify);
 	}
+	int dim[3] = {(int)nim->nx, (int)nim->ny, (int)nim->nz};
+	char c = (char)toupper((unsigned char)iso[0]);
+	if (atlasFilename)
+		; /* mesh_atlas meshes each label at 0.5 */
+	else if (c == 'D' || c == 'M' || c == 'B') {   /* the shared Otsu levels, as nii2mesh computes them */
+		float lev[3];
+		if (mesh_isolevels((float *)nim->data, dim[0] * dim[1] * dim[2], lev)) {
+			printfx("Cannot pick an isolevel (no finite intensity range): give '-i <value>'\n");
+			return EXIT_FAILURE;
+		}
+		o.isolevel = lev[c == 'D' ? 0 : (c == 'M' ? 1 : 2)];
+	} else
+		o.isolevel = atof(iso);
+	if (o.verbose)
+		printfx("bubbles=%d isolevel=%g preSmooth=%d quality=%d smooth=%d reduction=%g verbose=%d\n",
+			o.fillBubbles, o.isolevel, o.preSmooth, o.quality, o.postSmooth, o.reduceFraction, o.verbose);
+	// no sform: the qform, which nifti_io fills from pixdim when absent (sto_xyz is then all zero,
+	// and every vertex landed on the origin)
+	nifti_dmat44 m = (nim->sform_code > 0) ? nim->sto_xyz : nim->qto_xyz;
+	float sto[3][4];
+	for (int r = 0; r < 3; r++)
+		for (int c = 0; c < 4; c++)
+			sto[r][c] = m.m[r][c];
+	if (atlasFilename)
+		return mesh_atlas((float *)nim->data, dim, sto, atlasFilename, o, argv[argc-1]);
+	return mesh_volume((float *)nim->data, dim, sto, &o, argv[argc-1]);
 	#else
 		printfx("Not compiled for meshify.\n");
 		return EXIT_FAILURE;

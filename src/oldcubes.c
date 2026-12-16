@@ -462,14 +462,14 @@ int triTable[256][16] =
 	return(nvert);
 }
 
-int marchingCubes(float * img, short dim[3], int lo[3], int hi[3], int originalMC, float isolevel, vec3d **vs, vec3i **ts, int *nv, int *nt) {
+int marchingCubes(float * img, const int dim[3], int lo[3], int hi[3], int originalMC, float isolevel, vec3d **vs, vec3i **ts, int *nv, int *nt) {
 	int NX = dim[0];
 	int NY = dim[1];
 	int NXY = NX * NY;
 
 	GRIDCELL grid;
 	int ptsCapacity = 65536 * 16;
-	vec3d *pts = (vec3d *) malloc(ptsCapacity * sizeof(vec3d));
+	vec3d *pts = (vec3d *) mesh_malloc(ptsCapacity, sizeof(vec3d));
 	int npt = 0;
 	for (int z=lo[2];z<hi[2]-1;z++) {
 		for (int y=lo[1];y<hi[1]-1;y++) {
@@ -484,19 +484,16 @@ int marchingCubes(float * img, short dim[3], int lo[3], int hi[3], int originalM
 				grid.val[6] = img[zy+x+1+NX+NXY];
 				grid.val[7] = img[zy+x+NX+NXY];
 				grid.p000 = setVec3d(x  ,y  ,z  );
-				if ((npt + 30) > ptsCapacity) {
-					int newCapacity = round (ptsCapacity * 1.5);
-					vec3d *tmp = (vec3d *)realloc(pts, newCapacity*sizeof(vec3d));
-					if (tmp == NULL) {
+				if ((npt + 30) > ptsCapacity) { // one cube adds at most 5 triangles (15 vertices)
+					if (ptsCapacity > MESH_MAX_COUNT / 3 * 2) {
 						free(pts);
-						printf("marching cubes: out of memory\n");
+						printf("marching cubes: more than %d vertices\n", MESH_MAX_COUNT);
 						return EXIT_FAILURE;
 					}
-					pts = tmp;
-					ptsCapacity = newCapacity;
+					ptsCapacity += ptsCapacity / 2;
+					pts = (vec3d *)mesh_realloc(pts, ptsCapacity, sizeof(vec3d));
 				}
-				vec3d *ptsn = &pts[npt];
-				npt += PolygoniseCube(grid,isolevel,ptsn);
+				npt += PolygoniseCube(grid,isolevel,&pts[npt]);
 			}
 		}
 	}
@@ -505,25 +502,12 @@ int marchingCubes(float * img, short dim[3], int lo[3], int hi[3], int originalM
 		printf("marching cubes failed to identify triangles with an isolevel of %g\n", isolevel);
 		return EXIT_FAILURE;
 	}
-	*vs = (vec3d *) malloc(npt*sizeof(vec3d));
-	for (int i = 0; i < npt; i++) {
-		(*vs)[i] = pts[i];
-	}
-	free(pts);
+	*vs = (vec3d *) mesh_realloc(pts, npt, sizeof(vec3d));
 	int ntri = npt / 3;
-	*ts = (vec3i *) malloc(ntri * sizeof(vec3i));
-	//vec3i *tris = (vec3i *) malloc(ntri * sizeof(vec3i));
-	int j = 0;
-	for (int i=0;i<ntri;i++) {
-		(*ts)[i].x = j;
-		j++;
-		(*ts)[i].y = j;
-		j++;
-		(*ts)[i].z = j;
-		j++;
-	}
+	*ts = (vec3i *) mesh_malloc(ntri, sizeof(vec3i));
+	for (int i=0;i<ntri;i++)
+		(*ts)[i] = (vec3i){3 * i, 3 * i + 1, 3 * i + 2};
 	*nv = npt; //number of vertices
 	*nt = ntri; //number of triangles
 	return EXIT_SUCCESS;
 }
-

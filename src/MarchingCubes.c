@@ -26,6 +26,7 @@
 #include <math.h>
 #include "LookUpTable.h"
 #include "MarchingCubes.h"
+#include "meshtypes.h"
 #ifdef MC_SELF_TEST
  #include <unistd.h>
 #endif
@@ -76,7 +77,7 @@ MCB *MarchingCubes( int size_x, int size_y , int size_z  )
 {
 // defaults are -1 for all size_ -----------------------------------------------------------------------------
   MCB *mcb=NULL;
-  mcb = (MCB *)malloc(sizeof(MCB));
+  mcb = (MCB *)mesh_malloc(1, sizeof(MCB));
   mcb->originalMC = false;
   mcb->size_x = size_x;
   mcb->size_y = size_y;
@@ -162,14 +163,15 @@ void run(MCB *mcb)
 void init_temps(MCB *mcb)
 //-----------------------------------------------------------------------------
 {
-  mcb->data = (float*)calloc(mcb->size_x * mcb->size_y * mcb->size_z, sizeof(float)) ;
-  mcb->x_verts = (int*)calloc(mcb->size_x * mcb->size_y * mcb->size_z, sizeof(int)) ;
-  mcb->y_verts = (int*)calloc(mcb->size_x * mcb->size_y * mcb->size_z, sizeof(int));
-  mcb->z_verts = (int*)calloc(mcb->size_x * mcb->size_y * mcb->size_z, sizeof(int)) ;
+  size_t n = (size_t)mcb->size_x * mcb->size_y * mcb->size_z ;
+  mcb->data = (float*)mesh_calloc(n, sizeof(float)) ;
+  mcb->x_verts = (int*)mesh_malloc(n, sizeof(int)) ;
+  mcb->y_verts = (int*)mesh_malloc(n, sizeof(int));
+  mcb->z_verts = (int*)mesh_malloc(n, sizeof(int)) ;
 
-  memset( mcb->x_verts, -1, mcb->size_x * mcb->size_y * mcb->size_z * sizeof( int ) ) ;
-  memset( mcb->y_verts, -1, mcb->size_x * mcb->size_y * mcb->size_z * sizeof( int ) ) ;
-  memset( mcb->z_verts, -1, mcb->size_x * mcb->size_y * mcb->size_z * sizeof( int ) ) ;
+  memset( mcb->x_verts, -1, n * sizeof( int ) ) ;
+  memset( mcb->y_verts, -1, n * sizeof( int ) ) ;
+  memset( mcb->z_verts, -1, n * sizeof( int ) ) ;
 
   memset( mcb->N, 0, 15 * sizeof(int) ) ;
 }
@@ -186,8 +188,8 @@ void init_all (MCB *mcb)
 
   mcb->nverts = mcb->ntrigs = 0 ;
   mcb->Nverts = mcb->Ntrigs = ALLOC_SIZE ;
-  mcb->vertices  = (Vertex*)calloc(mcb->Nverts, sizeof(Vertex)) ;
-  mcb->triangles = (Triangle*)calloc(mcb->Ntrigs, sizeof(Triangle));
+  mcb->vertices  = (Vertex*)mesh_calloc(mcb->Nverts, sizeof(Vertex)) ;
+  mcb->triangles = (Triangle*)mesh_calloc(mcb->Ntrigs, sizeof(Triangle));
 }
 //_____________________________________________________________________________
 
@@ -832,20 +834,17 @@ void add_triangle( MCB *mcb , const char* trig, char n, int v12 )
       print_cube(mcb) ;
     }
 
-    if( t%3 == 2 )
+    // a triangle on an edge with no vertex (-1) is dropped: its index would reach the vertex arrays
+    if( t%3 == 2 && tv[0] >= 0 && tv[1] >= 0 && tv[2] >= 0 )
     { 
       Triangle *T = NULL;
       if( mcb->ntrigs >= mcb->Ntrigs )
       {
-        Triangle *temp = mcb->triangles ;
-        Triangle *newMem = (Triangle*)malloc(2*mcb->Ntrigs * sizeof(Triangle));
-        if (newMem == NULL) {
-          printf("Marching Cubes: failed to reallocate triangles\n");
-          return;
+        if( mcb->Ntrigs > MESH_MAX_COUNT / 2 ) {
+          fprintf(stderr, "Marching Cubes: more than %d triangles\n", MESH_MAX_COUNT);
+          exit(EXIT_FAILURE);
         }
-        memcpy( newMem, temp, mcb->Ntrigs*sizeof(Triangle) ) ;
-        free(temp) ;
-        mcb->triangles = newMem ;
+        mcb->triangles = (Triangle*)mesh_realloc(mcb->triangles, 2 * (size_t)mcb->Ntrigs, sizeof(Triangle));
         if (debug) printf("%d allocated triangles\n", mcb->Ntrigs) ;
         mcb->Ntrigs *= 2 ;
       }
@@ -917,15 +916,11 @@ void test_vertex_addition(MCB *mcb)
 {
   if( mcb->nverts >= mcb->Nverts )
   {
-    Vertex *temp = mcb->vertices ;
-    Vertex *newMem = (Vertex*)malloc(mcb->Nverts*2 * sizeof(Vertex)) ;
-    if (newMem == NULL) {
-      printf("Marching Cubes: failed to reallocate vertices\n");
-      return;
+    if( mcb->Nverts > MESH_MAX_COUNT / 2 ) {
+      fprintf(stderr, "Marching Cubes: more than %d vertices\n", MESH_MAX_COUNT);
+      exit(EXIT_FAILURE);
     }
-    memcpy( newMem, temp, mcb->Nverts*sizeof(Vertex) ) ;
-    free(temp) ;
-    mcb->vertices = newMem ;
+    mcb->vertices = (Vertex*)mesh_realloc(mcb->vertices, 2 * (size_t)mcb->Nverts, sizeof(Vertex));
     if (debug) printf("%d allocated vertices\n", mcb->Nverts) ;
     mcb->Nverts *= 2 ;
   }
@@ -1083,11 +1078,15 @@ int add_c_vertex( MCB *mcb)
 
 #ifdef NII2MESH
 
-int marchingCubes(float * img, short dim[3], int lo[3], int hi[3], int originalMC, float isolevel, vec3d **vs, vec3i **ts, int *nv, int *nt) {
-  MCB * mcp = MarchingCubes(-1, -1, -1);
+int marchingCubes(float * img, const int dim[3], int lo[3], int hi[3], int originalMC, float isolevel, vec3d **vs, vec3i **ts, int *nv, int *nt) {
   int NX = hi[0] - lo[0] + 1;
   int NY = hi[1] - lo[1] + 1;
   int NZ = hi[2] - lo[2] + 1;
+  if ((size_t)NX * NY * NZ > INT_MAX) { // the padding row/column/slice can push a valid input past int indexing
+    fprintf(stderr, "marching cubes: volume too large\n");
+    return EXIT_FAILURE;
+  }
+  MCB * mcp = MarchingCubes(-1, -1, -1);
   set_resolution( mcp, NX, NY, NZ) ;
   init_all(mcp) ;
   float * im = mcp->data;
@@ -1100,36 +1099,39 @@ int marchingCubes(float * img, short dim[3], int lo[3], int hi[3], int originalM
   mn = mn - isolevel;
   for (int i=0;i<outXYZ;i++)
     im[i] = mn;
-  int i = 0;
+  int copyX = (NX < dim[0] - lo[0]) ? NX : (dim[0] - lo[0]);
+  int copyY = (NY < dim[1] - lo[1]) ? NY : (dim[1] - lo[1]);
+  int copyZ = (NZ < dim[2] - lo[2]) ? NZ : (dim[2] - lo[2]);
   int inX = dim[0];
   int inXY = dim[0] * dim[1];
-  for (int z=0;z<NZ;z++) //fill voxels
-    for (int y=0;y<NY;y++) {
-      int zy = ((y+lo[1]) * inX) + ((z+lo[2]) * inXY);
-      for (int x=0;x<NX;x++) {
-        int j = lo[0] + x + zy;
-        if (j < inXYZ)
-          im[i] = img[j] - isolevel;
-        i++;
-      }
+  for (int z = 0; z < copyZ; z++) {
+    int zoff = (z + lo[2]) * inXY + lo[0];
+    int dz = z * NX * NY;
+    for (int y = 0; y < copyY; y++) {
+      const float *src = img + zoff + (y + lo[1]) * inX;
+      float *dst = im + dz + y * NX;
+      for (int x = 0; x < copyX; x++)
+        dst[x] = src[x] - isolevel;
     }
+  }
   set_method(mcp, originalMC );
   run(mcp) ;
   clean_temps(mcp) ;
   if ((mcp->nverts < 3) || (mcp->ntrigs < 1)) {
+    printf("marching cubes failed to identify triangles with an isolevel of %g\n", isolevel);
     clean_all(mcp);
     free(mcp);
     return EXIT_FAILURE;
   }
   int npt = mcp->nverts;
-  *vs = (vec3d *) malloc(npt*sizeof(vec3d));
+  *vs = (vec3d *) mesh_malloc(npt, sizeof(vec3d));
   for (int i = 0; i < npt; i++) {
     (*vs)[i].x = mcp->vertices[i].x + lo[0];
     (*vs)[i].y = mcp->vertices[i].y + lo[1];
     (*vs)[i].z = mcp->vertices[i].z + lo[2];
   }
   int ntri = mcp->ntrigs;
-  *ts = (vec3i *) malloc(ntri * sizeof(vec3i));
+  *ts = (vec3i *) mesh_malloc(ntri, sizeof(vec3i));
   for (int i=0;i<ntri;i++) {
     (*ts)[i].x = mcp->triangles[i].v3;
     (*ts)[i].y = mcp->triangles[i].v2;

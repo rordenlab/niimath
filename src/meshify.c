@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "print.h"
 #ifdef _MSC_VER
 
 #else
@@ -24,6 +25,7 @@
 #endif
 #include "bwlabel.h"
 #include "meshtypes.h"
+#include "quadric.h"
 #include "radixsort.h"
 #ifdef USE_CLASSIC_CUBES
 #include "oldcubes.h"
@@ -47,15 +49,11 @@ static double dx(vec3d p0, vec3d p1) {
 static int unify_vertices(vec3d **inpt, vec3i *tris, int npt, int ntri, bool verbose) {
 	double startTime = clockMsec();
 	vec3d *pts = *inpt;
-	float *dx_in = (float *)malloc(npt * sizeof(float));
-	float *dx_out = (float *)malloc(npt * sizeof(float));
-	uint32_t *idx_in = (uint32_t *)malloc(npt * sizeof(uint32_t));
-	uint32_t *idx_out = (uint32_t *)malloc(npt * sizeof(uint32_t));
-	int *old2new = (int *)malloc(npt * sizeof(int));
-	if (!dx_in || !dx_out || !idx_in || !idx_out || !old2new) {
-		free(dx_in); free(dx_out); free(idx_in); free(idx_out); free(old2new);
-		return npt;
-	}
+	float *dx_in = (float *)mesh_malloc(npt, sizeof(float));
+	float *dx_out = (float *)mesh_malloc(npt, sizeof(float));
+	uint32_t *idx_in = (uint32_t *)mesh_malloc(npt, sizeof(uint32_t));
+	uint32_t *idx_out = (uint32_t *)mesh_malloc(npt, sizeof(uint32_t));
+	int *old2new = (int *)mesh_malloc(npt, sizeof(int));
 	vec3d ref = pts[0];
 	for (int i = 0; i < npt; i++) {
 		dx_in[i] = dx(ref, pts[i]);
@@ -96,12 +94,8 @@ static int unify_vertices(vec3d **inpt, vec3i *tris, int npt, int ntri, bool ver
 		tris[i].y = old2new[tris[i].y];
 		tris[i].z = old2new[tris[i].z];
 	}
-	vec3d *newpts = (vec3d *)calloc(nnew, sizeof(vec3d));
-	char *written = (char *)calloc(nnew, sizeof(char));
-	if (!newpts || !written) {
-		free(newpts); free(written); free(dx_out); free(idx_out); free(old2new);
-		return npt;
-	}
+	vec3d *newpts = (vec3d *)mesh_malloc(nnew, sizeof(vec3d));
+	char *written = (char *)mesh_calloc(nnew, sizeof(char));
 	for (int i = 0; i < npt; i++) {
 		int ni = old2new[i];
 		if (!written[ni]) {
@@ -124,68 +118,33 @@ static int unify_vertices(vec3d **inpt, vec3i *tris, int npt, int ntri, bool ver
 // #define DBL_EPSILON 2.2204460492503131e-16 // double
 #endif
 
-static int remove_degenerate_triangles(vec3d *pts, vec3i **intris, int ntri, bool verbose) {
-	// reduces the number of triangles, number of vertices unchanged
+static bool degenerate(const vec3d *pts, vec3i t) {
+	if (t.x == t.y || t.x == t.z || t.y == t.z)
+		return true;
+	// sorted lengths a >= b >= c
+	double l = dx(pts[t.x], pts[t.y]);
+	double m = dx(pts[t.x], pts[t.z]);
+	double n = dx(pts[t.y], pts[t.z]);
+	double c = fmin(fmin(l, m), n);
+	double a = fmax(fmax(l, m), n);
+	double b = l + m + n - a - c;
+	if ((c - (a - b)) <= 0.0)
+		return true;
+	// Heron's formula rejects triangles of tiny area (scaled area improves the watertight check):
+	//  Kahan, Miscalculating Area and Angles of a Needle-like Triangle
+	//  https://people.eecs.berkeley.edu/~wkahan/Triangle.pdf
+	double area4 = 0.25 * sqrt((a + (b + c)) * (c - (a - b)) * (c + (a - b)) * (a + (b - c)));
+	return area4 < 1e-10 * (a * b);
+}
+
+static int remove_degenerate_triangles(vec3d *pts, vec3i *tris, int ntri, bool verbose) {
+	// reduces the number of triangles in place, number of vertices unchanged
 	double startTime = clockMsec();
-	vec3i *tris = *intris;
-	int *isdegenerate = (int *)malloc(ntri * sizeof(int));
-	if (!isdegenerate) return ntri;
-	int ndegenerate = 0;
-	for (int i = 0; i < ntri; i++) {
-		// sorted lengths a ≥ b ≥ c
-		isdegenerate[i] = 0;
-		double l = dx(pts[tris[i].x], pts[tris[i].y]);
-		double m = dx(pts[tris[i].x], pts[tris[i].z]);
-		double n = dx(pts[tris[i].y], pts[tris[i].z]);
-		double c = fmin(fmin(l, m), n);
-		double a = fmax(fmax(l, m), n);
-		double b = l + m + n - a - c;
-		if ((c - (a - b)) <= 0.0) {
-			isdegenerate[i] = 1;
-			ndegenerate++;
-			continue;
-		}
-		if (tris[i].x == tris[i].y || tris[i].x == tris[i].z || tris[i].y == tris[i].z) {
-				isdegenerate[i] = 1;
-				ndegenerate++;
-				continue;
-		}
-#define REQUIRE_SIGNIFICANT_AREA
-#ifdef REQUIRE_SIGNIFICANT_AREA
-		// use Heron’s Formula to eliminate triangles of tiny area
-		//  see Kahan: Miscalculating Area and Angles of a Needle-like Triangle
-		//  https://people.eecs.berkeley.edu/~wkahan/Triangle.pdf
-		// n.b. scale area improves watertight check
-		double area4 = 0.25 * sqrt((a + (b + c)) * (c - (a - b)) * (c + (a - b)) * (a + (b - c)));
-		if (area4 < 1e-10 * (a * b)) {
-			isdegenerate[i] = 1;
-			ndegenerate++;
-		}
-#endif // REQUIRE_SIGNIFICANT_AREA
-	}
-	if (ndegenerate == 0) {
-		free(isdegenerate);
-		return ntri;
-	}
-	int newtri = ntri - ndegenerate;
-	vec3i *oldtris = (vec3i *)malloc(ntri * sizeof(vec3i));
-	if (!oldtris) { free(isdegenerate); return ntri; }
+	int newtri = 0;
 	for (int i = 0; i < ntri; i++)
-		oldtris[i] = tris[i];
-	free(*intris);
-	*intris = (vec3i *)malloc(newtri * sizeof(vec3i));
-	if (!*intris) { free(oldtris); free(isdegenerate); *intris = oldtris; return ntri; }
-	tris = *intris;
-	int j = 0;
-	for (int i = 0; i < ntri; i++) {
-		if (isdegenerate[i])
-			continue;
-		tris[j] = oldtris[i];
-		j++;
-	}
-	free(oldtris);
-	free(isdegenerate);
-	if (verbose)
+		if (!degenerate(pts, tris[i]))
+			tris[newtri++] = tris[i];
+	if (verbose && newtri < ntri)
 		printf("remove degenerate triangles %d -> %d: %ld ms\n", ntri, newtri, timediff(startTime, clockMsec()));
 	return newtri;
 }
@@ -194,100 +153,77 @@ static int quick_smooth(float *img, int nx, int ny, int nz) {
 	if ((nx < 5) || (ny < 5) || (nz < 5))
 		return EXIT_FAILURE;
 	int nvox = nx * ny * nz;
-	float *tmp = (float *)malloc(nvox * sizeof(float));
-	if (!tmp) return EXIT_FAILURE;
-#define kwid 2
-#define k0 0.45
-#define k1 0.225
-#define k2 0.05
-	int nxy = nx * ny;
-	int nxy2 = nxy * 2;
-	int nx2 = nx * 2;
-	// smooth column direction
-	memcpy(tmp, img, nvox * sizeof(float)); // dst,src,n
+	float *tmp = (float *)mesh_malloc(nvox, sizeof(float));
+	const double k0 = 0.45, k1 = 0.225, k2 = 0.05;   /* double, as before: float constants changed -p 1 output */
+	int nxy = nx * ny, nxy2 = nxy * 2, nx2 = nx * 2;
+	/* x pass: img -> tmp (x innermost, sequential) */
 	for (int z = 0; z < nz; z++) {
 		for (int y = 0; y < ny; y++) {
-			int zy = (y * nx) + (z * nxy);
-			for (int x = kwid; x < (nx - kwid); x++) {
-				int v = zy + x;
-				tmp[v] = (img[v - 2] * k2) + (img[v - 1] * k1) + (img[v] * k0) + (img[v + 1] * k1) + (img[v + 2] * k2);
-			}
+			int zy = y * nx + z * nxy;
+			const float *s = img + zy;
+			float *d = tmp + zy;
+			d[0] = s[0]; d[1] = s[1];
+			for (int x = 2; x < nx - 2; x++)
+				d[x] = s[x - 2] * k2 + s[x - 1] * k1 + s[x] * k0 + s[x + 1] * k1 + s[x + 2] * k2;
+			d[nx - 2] = s[nx - 2]; d[nx - 1] = s[nx - 1];
 		}
 	}
-	// smooth row direction:
-	memcpy(img, tmp, nvox * sizeof(float)); // dst,src,n
+	/* y pass: tmp -> img (x innermost, sequential) */
 	for (int z = 0; z < nz; z++) {
-		for (int x = 0; x < nx; x++) {
-			int xz = x + (z * nxy);
-			for (int y = kwid; y < (ny - kwid); y++) {
-				int v = xz + (y * nx);
-				tmp[v] = (img[v - nx2] * k2) + (img[v - nx] * k1) + (img[v] * k0) + (img[v + nx] * k1) + (img[v + nx2] * k2);
-			}
+		int zoff = z * nxy;
+		memcpy(img + zoff, tmp + zoff, (size_t)(2 * nx) * sizeof(float));
+		for (int y = 2; y < ny - 2; y++) {
+			const float *s = tmp + zoff + y * nx;
+			float *d = img + zoff + y * nx;
+			for (int x = 0; x < nx; x++)
+				d[x] = s[x - nx2] * k2 + s[x - nx] * k1 + s[x] * k0 + s[x + nx] * k1 + s[x + nx2] * k2;
 		}
+		memcpy(img + zoff + (ny - 2) * nx, tmp + zoff + (ny - 2) * nx, (size_t)(2 * nx) * sizeof(float));
 	}
-	memcpy(img, tmp, nvox * sizeof(float)); // dst,src,n
-	for (int y = 0; y < ny; y++) {
-		for (int x = 0; x < nx; x++) {
-			int yx = (y * nx) + x;
-			for (int z = kwid; z < (nz - kwid); z++) {
-				int v = yx + (z * nxy);
-				img[v] = (tmp[v - nxy2] * k2) + (tmp[v - nxy] * k1) + (tmp[v] * k0) + (tmp[v + nxy] * k1) + (tmp[v + nxy2] * k2);
-			}
-		}
+	/* z pass: img -> tmp, then one copy back */
+	memcpy(tmp, img, (size_t)(2 * nxy) * sizeof(float));
+	for (int z = 2; z < nz - 2; z++) {
+		const float *s = img + z * nxy;
+		float *d = tmp + z * nxy;
+		for (int i = 0; i < nxy; i++)
+			d[i] = s[i - nxy2] * k2 + s[i - nxy] * k1 + s[i] * k0 + s[i + nxy] * k1 + s[i + nxy2] * k2;
 	}
+	memcpy(tmp + (nz - 2) * nxy, img + (nz - 2) * nxy, (size_t)(2 * nxy) * sizeof(float));
+	memcpy(img, tmp, (size_t)nvox * sizeof(float));
 	free(tmp);
 	return EXIT_SUCCESS;
 }
 
-static void dilate(float *img, size_t dim[3], bool is26) {
+static void dilate(float *img, const int dim[3]) { // 26-neighbor dilation of a binary mask
 	int nx = dim[0];
 	int ny = dim[1];
 	int nz = dim[2];
 	int nxy = nx * ny;
 	int nvox = nx * ny * nz;
-	uint8_t *mask = (uint8_t *)malloc(nvox * sizeof(uint8_t));
-	if (!mask) return;
-	memset(mask, 0, nvox * sizeof(uint8_t));
-	int numk = 6;
-	if (is26)
-		numk = 26;
-	int32_t *k = (int32_t *)malloc(numk * sizeof(int32_t)); // queue with untested seed
-	if (!k) { free(mask); return; }
-	if (is26) {
-		int j = 0;
-		for (int z = -1; z <= 1; z++)
-			for (int y = -1; y <= 1; y++)
-				for (int x = -1; x <= 1; x++) {
-					if ((x == 0) && (y == 0) && (z == 0))
-						continue;
-					k[j] = x + (y * nx) + (z * nx * ny);
-					j++;
-				} // for x
-	} else {			// if 26 neighbors else 6..
-		k[0] = nx * ny; // up
-		k[1] = -k[0];	// down
-		k[2] = nx;		// anterior
-		k[3] = -k[2];	// posterior
-		k[4] = 1;		// left
-		k[5] = -1;
-	}
+	uint8_t *mask = (uint8_t *)mesh_calloc(nvox, sizeof(uint8_t));
+	int k[26], numk = 0;
+	for (int z = -1; z <= 1; z++)
+		for (int y = -1; y <= 1; y++)
+			for (int x = -1; x <= 1; x++)
+				if (x || y || z)
+					k[numk++] = x + (y * nx) + (z * nxy);
 	for (int z = 1; z < (nz - 1); z++) {
 		for (int y = 1; y < (ny - 1); y++) {
-			size_t iyz = +(z * nxy) + (y * nx);
+			int iyz = (z * nxy) + (y * nx);
 			for (int x = 1; x < (nx - 1); x++) {
-				size_t vx = iyz + x;
-				for (int n = 1; n < numk; n++) {
-					if (img[vx + k[n]] > 0)
+				int vx = iyz + x;
+				for (int n = 0; n < numk; n++)
+					if (img[vx + k[n]] > 0) {
 						mask[vx] = 1;
-				} // check all neighbors
-			} // x
-		} // y
-	} // z
-	for (int v = 1; v < nvox; v++)
-		if (mask[v] > 0)
+						break;
+					}
+			}
+		}
+	}
+	for (int v = 0; v < nvox; v++)
+		if (mask[v])
 			img[v] = 1;
 	free(mask);
-	free(k);
 }
 
 double clockMsec(void) { // return milliseconds since midnight
@@ -310,9 +246,8 @@ long timediff(double startTimeMsec, double endTimeMsec) {
 	return round(endTimeMsec - startTimeMsec);
 }
 
-int meshify(float *img, short dim[3], int originalMC, float isolevel, vec3i **t, vec3d **p, int *nt, int *np, bool preSmooth, bool onlyLargest, bool fillBubbles, bool verbose) {
-	// img: input volume
-	// hdr: nifti header
+int meshify(float *img, const int dim[3], int originalMC, float isolevel, vec3i **t, vec3d **p, int *nt, int *np, bool preSmooth, bool onlyLargest, bool fillBubbles, bool verbose) {
+	// img: input volume, x fastest; modified in place
 	// isolevel: air/surface threshold
 	// t: triangle indices e.g. [0,1,3] indicates triangle composed of vertices 0,1,3
 	// p: 3D points, aka vertices
@@ -321,26 +256,47 @@ int meshify(float *img, short dim[3], int originalMC, float isolevel, vec3i **t,
 	int NX = dim[0];
 	int NY = dim[1];
 	int NZ = dim[2];
-	int nvox = NX * NY * NZ;
-	// preSmooth: Gaussian blur to soften image
-	if (preSmooth) {
-		double startTime = clockMsec();
-		quick_smooth(img, NX, NY, NZ);
-		if (verbose)
-			printf("pre-smooth: %ld ms\n", timediff(startTime, clockMsec()));
+	if (NX < 2 || NY < 2 || NZ < 2 || (int64_t)NX * NY * NZ > INT_MAX) {
+		printf("Error: mesh needs 2..%d voxels per dimension (%dx%dx%d)\n", INT_MAX, NX, NY, NZ);
+		return EXIT_FAILURE;
 	}
-	// determine image intensity range - ensure isolvel will detect edge
-	float mx = img[0];
-	float mn = mx;
+	int nvox = NX * NY * NZ;
+	// intensity range of finite voxels. A non-finite voxel becomes the nearest finite extreme:
+	// NaN and -Inf are background.  (A NaN corner made marching cubes emit vertex index -1, and
+	// an Inf one interpolates to an Inf/NaN vertex.)
+	float mx = -FLT_MAX;
+	float mn = FLT_MAX;
+	int nonfinite = 0;
 	for (int i = 0; i < nvox; i++) {
+		if (!isfinite(img[i])) {
+			nonfinite++;
+			continue;
+		}
 		mx = fmaxf(mx, img[i]);
 		mn = fminf(mn, img[i]);
 	}
-	if (mn == mx) {
+	if (!(mn < mx)) {
 		printf("Error: No variability in image intensity.\n");
 		return EXIT_FAILURE;
 	}
-	if ((isolevel <= mn) || (isolevel > mx)) {
+	if (nonfinite)
+		for (int i = 0; i < nvox; i++)
+			if (!isfinite(img[i]))
+				img[i] = (img[i] > 0) ? mx : mn;
+	// preSmooth: Gaussian blur to soften image
+	if (preSmooth) {
+		double startTime = clockMsec();
+		if (quick_smooth(img, NX, NY, NZ) == EXIT_SUCCESS) {
+			mx = mn = img[0];
+			for (int i = 0; i < nvox; i++) {
+				mx = fmaxf(mx, img[i]);
+				mn = fminf(mn, img[i]);
+			}
+		}
+		if (verbose)
+			printf("pre-smooth: %ld ms\n", timediff(startTime, clockMsec()));
+	}
+	if (!(isolevel > mn && isolevel <= mx)) {
 		isolevel = 0.5 * (mn + mx);
 		printf("Suggested isolevel out of range. Intensity range %g..%g, setting isolevel to %g\n", mn, mx, isolevel);
 	}
@@ -349,21 +305,19 @@ int meshify(float *img, short dim[3], int originalMC, float isolevel, vec3i **t,
 	//(optional) fill bubbles and only extract largest contiguous object
 	if ((onlyLargest) || (fillBubbles)) {
 		double startTime = clockMsec();
-		float *mask = (float *)malloc(nvox * sizeof(float));
-		if (!mask) return EXIT_FAILURE;
-		size_t dim[3] = {(size_t)NX, (size_t)NY, (size_t)NZ};
-		memset(mask, 0, nvox * sizeof(float));
+		float *mask = (float *)mesh_calloc(nvox, sizeof(float));
+		size_t sdim[3] = {(size_t)NX, (size_t)NY, (size_t)NZ};
 		for (int i = 0; i < nvox; i++)
 			if (img[i] >= isolevel)
 				mask[i] = 1;
-		bwlabel(mask, 18, dim, onlyLargest, fillBubbles);
+		bwlabel(mask, 18, sdim, onlyLargest, fillBubbles);
 		if (fillBubbles) {
 			for (int i = 0; i < nvox; i++)
 				if (mask[i] != 0)
 					img[i] = fmax(img[i], isolevel);
 		}
 		if (onlyLargest) {
-			dilate(mask, dim, true); // expand by one voxel to preserve subvoxel edges
+			dilate(mask, dim); // expand by one voxel to preserve subvoxel edges
 			for (int i = 0; i < nvox; i++)
 				if (mask[i] == 0)
 					img[i] = mn;
@@ -373,7 +327,7 @@ int meshify(float *img, short dim[3], int originalMC, float isolevel, vec3i **t,
 			printf("voxel clustering (largest cluster, bubbles): %ld ms\n", timediff(startTime, clockMsec()));
 	}
 	// edge darken
-	float edgeMax = 0.75 * (mn + isolevel);
+	float edgeMax = mn + 0.75 * (isolevel - mn);   /* 0.75 * (mn + isolevel) exceeded isolevel when mn > 0 and opened the surface */
 	int vx = 0;
 	int lo[3] = {NX, NY, NZ};
 	int hi[3] = {0, 0, 0};
@@ -392,7 +346,6 @@ int meshify(float *img, short dim[3], int originalMC, float isolevel, vec3i **t,
 					img[vx] = fminf(edgeMax, img[vx]);
 				vx++;
 			}
-	// printf("Bounding box for bright voxels: %d..%d %d..%d %d..%d\n", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
 	for (int i = 0; i < 3; i++) {
 		lo[i] = MAX(lo[i] - 1, 0);
 		hi[i] = MIN(hi[i] + 2, dim[i]);
@@ -407,9 +360,12 @@ int meshify(float *img, short dim[3], int originalMC, float isolevel, vec3i **t,
 	if (verbose)
 		printf("marching cubes (%dx%dx%d): %ld ms\n", NX, NY, NZ, timediff(startTimeMC, clockMsec()));
 	npt = unify_vertices(&pts, tris, npt, ntri, verbose);
-	if (npt < 3)
+	ntri = remove_degenerate_triangles(pts, tris, ntri, verbose);
+	if (npt < 3 || ntri < 1) {
+		free(pts);
+		free(tris);
 		return EXIT_FAILURE;
-	ntri = remove_degenerate_triangles(pts, &tris, ntri, verbose);
+	}
 	*t = tris;
 	*p = pts;
 	*nt = ntri;
@@ -423,7 +379,7 @@ int meshify(float *img, short dim[3], int originalMC, float isolevel, vec3i **t,
  * self-intersections by Moller's 1997 triangle-triangle test on a uniform grid.  No dependencies.
  * Counts TRIANGLES that intersect, not pairs, so grid double-visits need no dedupe. */
 
-typedef struct { uint64_t key; int32_t n; int32_t t0, t1; } mc_edge;   /* t0/t1: first two faces */
+typedef struct { uint64_t key; int32_t n; } mc_edge;
 
 static uint64_t mc_ekey(int a, int b) {
 	return a < b ? ((uint64_t)a << 32) | (uint32_t)b : ((uint64_t)b << 32) | (uint32_t)a;
@@ -483,6 +439,30 @@ int mesh_tri_tri(const double *v0, const double *v1, const double *v2,
 /* Self-intersecting triangles: uniform grid over triangle AABBs, Moller tri-tri on cell-mates that
    share no vertex (coplanar overlap is deliberately not counted).  hit[t] = 1 for each crossing
    triangle.  Returns their count, or -1 when the grid did not fit in memory. */
+/* Pairs per cell are quadratic: faces piled on one point (a collapsed transform, a hostile file)
+   made a grid scan take hours.  MEASURED: brain, atlas and MNI meshes, smoothed and simplified,
+   have 25-50 cell-mate pairs per face; beyond ~100x that a grid user gives up. cnt[1..ncell]. */
+int mesh_grid_crowded(const int *cnt, int64_t ncell, int ntri) {
+	int64_t pairs = 0;
+	for (int64_t i = 1; i <= ncell; i++) pairs += (int64_t)cnt[i] * (cnt[i] - 1) / 2;
+	return pairs > 4096 * (int64_t)ntri + 65536;
+}
+
+/* Do faces (ia, pa) and (ib, pb) cross?  Disjoint faces: the Moller test.  Faces sharing one vertex
+   s can still cross away from it, and then an opposite edge pierces the other face; skipping them
+   (as this once did) missed crossings that MeshFix finds.  Faces sharing an edge cannot cross
+   unless coplanar, which the flip tests own. */
+int mesh_tri_pair(const int ia[3], const double *pa[3], const int ib[3], const double *pb[3]) {
+	int n = 0, sa = 0, sb = 0;
+	for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) if (ia[p] == ib[q]) { n++; sa = p; sb = q; }
+	if (n == 0) return mesh_tri_tri(pa[0], pa[1], pa[2], pb[0], pb[1], pb[2]);
+	if (n > 1) return 0;
+	const double *s = pa[sa], *a = pa[(sa + 1) % 3], *b = pa[(sa + 2) % 3], *c = pb[(sb + 1) % 3], *d = pb[(sb + 2) % 3];
+	double e1[3], e2[3], na[3];
+	mc_sub(a, s, e1); mc_sub(b, s, e2); mc_cross(e1, e2, na);
+	return mesh_shared_cross(s, a, b, c, d, na);
+}
+
 int mesh_self_intersections(vec3i *tris, vec3d *pts, int ntri, int npt, uint8_t *hit) {
 	int nself = 0;
 	if (npt < 1) return 0;
@@ -490,6 +470,7 @@ int mesh_self_intersections(vec3i *tris, vec3d *pts, int ntri, int npt, uint8_t 
 	double lo[3] = { pts[0].x, pts[0].y, pts[0].z }, hi[3] = { lo[0], lo[1], lo[2] }, elen = 0.0, cell;
 	for (int k = 0; k < 3; k++) if (!(fabs(lo[k]) <= DBL_MAX)) return -1;
 	int g[3], *cnt = NULL, *cell_tri = NULL;
+	float *tbox = NULL;
 	int64_t ncell;
 	for (int i = 1; i < npt; i++) {
 		double p[3] = { pts[i].x, pts[i].y, pts[i].z };
@@ -499,34 +480,43 @@ int mesh_self_intersections(vec3i *tris, vec3d *pts, int ntri, int npt, uint8_t 
 	cell = ntri ? 2.0 * elen / ntri : 1.0;
 	if (!(cell > 0.0)) cell = 1.0;
 	for (int k = 0; k < 3; k++) { double c = (hi[k] - lo[k]) / 256 + 1e-9; if (c > cell) cell = c; }   /* <= 257^3 cells */
-	for (int k = 0; k < 3; k++) g[k] = (int)((hi[k] - lo[k]) / cell) + 1;
+	double inv_cell = 1.0 / cell;
+	for (int k = 0; k < 3; k++) g[k] = (int)((hi[k] - lo[k]) * inv_cell) + 1;
 	ncell = (int64_t)g[0] * g[1] * g[2];
 	cnt = (int *)calloc((size_t)ncell + 1, sizeof(int));
-	if (!cnt) return -1;
+	tbox = (float *)malloc((size_t)ntri * 6 * sizeof(float));
+	if (!cnt || !tbox) { free(cnt); free(tbox); return -1; }
 	{
-		#define MC_CELLS(t, c0, c1) do { \
-			int _v[3] = { tris[t].x, tris[t].y, tris[t].z }; \
-			double _p[3][3] = { { pts[_v[0]].x, pts[_v[0]].y, pts[_v[0]].z }, { pts[_v[1]].x, pts[_v[1]].y, pts[_v[1]].z }, { pts[_v[2]].x, pts[_v[2]].y, pts[_v[2]].z } }; \
-			for (int _k = 0; _k < 3; _k++) { \
-				double _a = MIN(_p[0][_k], MIN(_p[1][_k], _p[2][_k])), _b = MAX(_p[0][_k], MAX(_p[1][_k], _p[2][_k])); \
-				c0[_k] = MAX(0, MIN(g[_k] - 1, (int)((_a - lo[_k]) / cell))); c1[_k] = MAX(0, MIN(g[_k] - 1, (int)((_b - lo[_k]) / cell))); } } while (0)
 		int64_t total = 0;
 		for (int t = 0; t < ntri; t++) {
-			int c0[3], c1[3];
-			MC_CELLS(t, c0, c1);
+			int v[3] = { tris[t].x, tris[t].y, tris[t].z }, c0[3], c1[3];
+			const double *p0 = &pts[v[0]].x, *p1 = &pts[v[1]].x, *p2 = &pts[v[2]].x;
+			float *bx = tbox + (size_t)t * 6;
+			for (int k = 0; k < 3; k++) {
+				double a = MIN(p0[k], MIN(p1[k], p2[k])), b = MAX(p0[k], MAX(p1[k], p2[k]));
+				bx[k] = mesh_lo_f(a);
+				bx[3 + k] = mesh_hi_f(b);
+				c0[k] = mesh_clamp_cell((bx[k] - lo[k]) * inv_cell, g[k]);
+				c1[k] = mesh_clamp_cell((bx[3 + k] - lo[k]) * inv_cell, g[k]);
+			}
 			total += (int64_t)(c1[0] - c0[0] + 1) * (c1[1] - c0[1] + 1) * (c1[2] - c0[2] + 1);
+			if (total > MESH_GRID_MAX(int)) { free(tbox); free(cnt); return -1; }   /* only a hostile mesh: faces spanning the whole grid */
 			for (int z = c0[2]; z <= c1[2]; z++) for (int y = c0[1]; y <= c1[1]; y++) for (int x = c0[0]; x <= c1[0]; x++)
 				cnt[1 + x + g[0] * (y + (int64_t)g[1] * z)]++;
 		}
-		if (total > INT_MAX) { free(cnt); return -1; }   /* only a hostile mesh: faces spanning the whole grid */
+		if (mesh_grid_crowded(cnt, ncell, ntri)) { free(tbox); free(cnt); return -1; }
 		for (int64_t i = 0; i < ncell; i++) cnt[i + 1] += cnt[i];
 		cell_tri = (int *)malloc((size_t)cnt[ncell] * sizeof(int));
 		int *fill = (int *)calloc((size_t)ncell, sizeof(int));
-		if (!cell_tri || !fill) { free(fill); free(cnt); free(cell_tri); return -1; }
+		if (!cell_tri || !fill) { free(fill); free(tbox); free(cnt); free(cell_tri); return -1; }
 		{
 			for (int t = 0; t < ntri; t++) {
 				int c0[3], c1[3];
-				MC_CELLS(t, c0, c1);
+				const float *bx = tbox + (size_t)t * 6;
+				for (int k = 0; k < 3; k++) {
+					c0[k] = mesh_clamp_cell((bx[k] - lo[k]) * inv_cell, g[k]);
+					c1[k] = mesh_clamp_cell((bx[3 + k] - lo[k]) * inv_cell, g[k]);
+				}
 				for (int z = c0[2]; z <= c1[2]; z++) for (int y = c0[1]; y <= c1[1]; y++) for (int x = c0[0]; x <= c1[0]; x++) {
 					int64_t c = x + g[0] * (y + (int64_t)g[1] * z);
 					cell_tri[cnt[c] + fill[c]++] = t;
@@ -538,27 +528,34 @@ int mesh_self_intersections(vec3i *tris, vec3d *pts, int ntri, int npt, uint8_t 
 			#pragma omp parallel for schedule(dynamic, 4096)
 			#endif
 			for (int64_t c = 0; c < ncell; c++) {
-				for (int i = cnt[c]; i < cnt[c + 1]; i++) for (int j = i + 1; j < cnt[c + 1]; j++) {
-					int a = cell_tri[i], b = cell_tri[j];
-					int va[3] = { tris[a].x, tris[a].y, tris[a].z }, vb[3] = { tris[b].x, tris[b].y, tris[b].z }, adj = 0;
-					for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) if (va[p] == vb[q]) adj = 1;
-					if (adj) continue;
-					if (mesh_tri_tri(&pts[va[0]].x, &pts[va[1]].x, &pts[va[2]].x, &pts[vb[0]].x, &pts[vb[1]].x, &pts[vb[2]].x)) {
-						#ifdef _OPENMP
-						#pragma omp atomic write
-						#endif
-						hit[a] = 1;
-						#ifdef _OPENMP
-						#pragma omp atomic write
-						#endif
-						hit[b] = 1;
+				for (int i = cnt[c]; i < cnt[c + 1]; i++) {
+					int a = cell_tri[i];
+					const float *ba = tbox + (size_t)a * 6;
+					int va[3] = { tris[a].x, tris[a].y, tris[a].z };
+					const double *pa[3] = { &pts[va[0]].x, &pts[va[1]].x, &pts[va[2]].x };
+					for (int j = i + 1; j < cnt[c + 1]; j++) {
+						int b = cell_tri[j];
+						const float *bb = tbox + (size_t)b * 6;
+						if ((bb[3] < ba[0]) | (bb[0] > ba[3]) | (bb[4] < ba[1]) | (bb[1] > ba[4]) | (bb[5] < ba[2]) | (bb[2] > ba[5])) continue;
+						int vb[3] = { tris[b].x, tris[b].y, tris[b].z };
+						const double *pb[3] = { &pts[vb[0]].x, &pts[vb[1]].x, &pts[vb[2]].x };
+						if (mesh_tri_pair(va, pa, vb, pb)) {
+							#ifdef _OPENMP
+							#pragma omp atomic write
+							#endif
+							hit[a] = 1;
+							#ifdef _OPENMP
+							#pragma omp atomic write
+							#endif
+							hit[b] = 1;
+						}
 					}
 				}
 			}
 		}
 		free(fill);
 	}
-	free(cnt); free(cell_tri);
+	free(tbox); free(cnt); free(cell_tri);
 	for (int t = 0; t < ntri; t++) nself += hit[t];
 	return nself;
 }
@@ -566,21 +563,18 @@ int mesh_self_intersections(vec3i *tris, vec3d *pts, int ntri, int npt, uint8_t 
 int mesh_report(vec3i *tris, vec3d *pts, int ntri, int npt, const char *label) {
 	double t0 = clockMsec();
 	size_t cap = 1;
-	while (cap < (size_t)ntri * 6) cap <<= 1;
+	while (cap <= (size_t)ntri * 3) cap <<= 1;   /* at most 3*ntri edges (soup); always leaves empty slots */
 	mc_edge *h = (mc_edge *)calloc(cap, sizeof(mc_edge));
 	int *uf = (int *)malloc((size_t)npt * sizeof(int));
 	int *deg = (int *)calloc((size_t)npt + 1, sizeof(int));
-	int *vt = (int *)malloc((size_t)ntri * 3 * sizeof(int));   /* vertex -> incident triangles, CSR */
-	uint8_t *hit = (uint8_t *)calloc((size_t)ntri, 1);
 	int nedge = 0, nbound = 0, nnonman = 0, nnmv = 0, ncomp = 0, nloops = 0, nself;
-	if (!h || !uf || !deg || !vt || !hit) { free(h); free(uf); free(deg); free(vt); free(hit); return 1; }
+	if (!h || !uf || !deg) { free(h); free(uf); free(deg); return 1; }
 	for (int i = 0; i < npt; i++) uf[i] = i;
 	for (int t = 0; t < ntri; t++) {
 		int v[3] = { tris[t].x, tris[t].y, tris[t].z };
 		for (int k = 0; k < 3; k++) {
 			mc_edge *e = mc_efind(h, cap, mc_ekey(v[k], v[(k + 1) % 3]) + 1);   /* +1: 0 is empty */
-			if (!e->key) { e->key = mc_ekey(v[k], v[(k + 1) % 3]) + 1; e->t0 = t; e->t1 = -1; nedge++; }
-			else if (e->t1 < 0) e->t1 = t;
+			if (!e->key) { e->key = mc_ekey(v[k], v[(k + 1) % 3]) + 1; nedge++; }
 			e->n++;
 			mc_union(uf, v[k], v[(k + 1) % 3]);
 			deg[v[k] + 1]++;
@@ -603,29 +597,41 @@ int mesh_report(vec3i *tris, vec3d *pts, int ntri, int npt, const char *label) {
 			free(onb);
 		}
 	}
-	/* non-manifold vertices: the incident triangles must form ONE fan joined by edges through v */
+	free(h);   /* release edge hash before vertex-fan CSR and self-intersection grid to curb peak RSS */
+	int *vt = (int *)malloc((size_t)ntri * 3 * sizeof(int));   /* vertex -> incident triangles, CSR */
+	if (!vt) { free(uf); free(deg); return 1; }
+	/* non-manifold vertices: the incident triangles must form ONE fan joined by edges through v.
+	   Faces sharing a neighbour u of v share the edge (v,u): `first` remembers the first such face
+	   per u (valid while stamp[u] == v), so a fan costs O(valence), not O(valence^2) */
 	for (int i = 0; i < npt; i++) deg[i + 1] += deg[i];
-	{	int *fill = (int *)calloc((size_t)npt, sizeof(int));
-		if (fill) {
-			for (int t = 0; t < ntri; t++) {
-				int v[3] = { tris[t].x, tris[t].y, tris[t].z };
-				for (int k = 0; k < 3; k++) vt[deg[v[k]] + fill[v[k]]++] = t;
-			}
-			for (int v = 0; v < npt; v++) {
-				int n = deg[v + 1] - deg[v], *tv = vt + deg[v], comps = n;
-				if (n < 2 || n > npt) continue;   /* uf is the scratch forest; n > npt only on duplicate-face garbage */
-				for (int a = 0; a < n; a++) uf[a] = a;   /* uf reused as a tiny local forest */
-				for (int a = 0; a < n; a++) for (int b = a + 1; b < n; b++) {
-					int ta = tv[a], tb = tv[b], va[3] = { tris[ta].x, tris[ta].y, tris[ta].z }, vb[3] = { tris[tb].x, tris[tb].y, tris[tb].z }, shared = 0;
-					for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) if (va[p] != v && va[p] == vb[q]) shared = 1;
-					if (shared && mc_find(uf, a) != mc_find(uf, b)) { uf[mc_find(uf, a)] = mc_find(uf, b); comps--; }
-				}
-				if (comps > 1) nnmv++;
-			}
-			free(fill);
+	{	int *fill = (int *)mesh_calloc(npt, sizeof(int)), *stamp = (int *)mesh_malloc(npt, sizeof(int)), *first = (int *)mesh_malloc(npt, sizeof(int));
+		for (int i = 0; i < npt; i++) stamp[i] = -1;
+		for (int t = 0; t < ntri; t++) {
+			int v[3] = { tris[t].x, tris[t].y, tris[t].z };
+			for (int k = 0; k < 3; k++) vt[deg[v[k]] + fill[v[k]]++] = t;
 		}
+		for (int v = 0; v < npt; v++) {
+			int n = deg[v + 1] - deg[v], *tv = vt + deg[v], comps = n;
+			if (n < 2 || n > npt) continue;   /* uf is the scratch forest; n > npt only on duplicate-face garbage */
+			for (int a = 0; a < n; a++) uf[a] = a;   /* uf reused as a tiny local forest */
+			for (int a = 0; a < n; a++) {
+				int va[3] = { tris[tv[a]].x, tris[tv[a]].y, tris[tv[a]].z };
+				for (int p = 0; p < 3; p++) {
+					int u = va[p];
+					if (u == v) continue;
+					if (stamp[u] != v) { stamp[u] = v; first[u] = a; continue; }
+					int ra = mc_find(uf, a), rb = mc_find(uf, first[u]);
+					if (ra != rb) { uf[ra] = rb; comps--; }
+				}
+			}
+			if (comps > 1) nnmv++;
+		}
+		free(fill); free(stamp); free(first);
 	}
-	nself = mesh_self_intersections(tris, pts, ntri, npt, hit);
+	free(uf); free(deg); free(vt);
+	uint8_t *hit = (uint8_t *)calloc((size_t)ntri, 1);
+	nself = hit ? mesh_self_intersections(tris, pts, ntri, npt, hit) : -1;
+	free(hit);
 	{	int euler = npt - nedge + ntri;
 		int genus2 = 2 * ncomp - nloops - euler;   /* 2G, from V - E + F = 2C - 2G - B */
 		char self[16] = "n/a", genus[16] = "n/a";   /* self: the grid did not fit; genus: only meaningful on a manifold */
@@ -634,7 +640,6 @@ int mesh_report(vec3i *tris, vec3d *pts, int ntri, int npt, const char *label) {
 		printf("%s: V=%d E=%d F=%d components=%d euler=%d genus=%s boundary_edges=%d holes=%d nonmanifold_edges=%d nonmanifold_vertices=%d self_intersecting=%s (%ld ms)\n",
 			label, npt, nedge, ntri, ncomp, euler, genus, nbound, nloops, nnonman, nnmv, self, timediff(t0, clockMsec()));
 	}
-	free(h); free(uf); free(deg); free(vt); free(hit);
 	return 0;
 }
 
@@ -663,6 +668,12 @@ static void swap_4bytes(size_t n, void *ar) { // 4 bytes at a time
 	return;
 }
 
+/* EXIT_FAILURE if any write, or the close, failed (e.g. disk full) */
+static int fclose_status(FILE *fp) {
+	int err = ferror(fp);
+	return (fclose(fp) || err) ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 #ifdef HAVE_ZLIB
 #ifdef HAVE_JSON
 
@@ -681,7 +692,7 @@ static int zmat_run(const size_t inputsize, unsigned char *inputstr, size_t *out
 	zs.zalloc = Z_NULL;
 	zs.zfree = Z_NULL;
 	zs.opaque = Z_NULL;
-	if (inputsize == 0)
+	if (inputsize == 0 || inputsize > UINT_MAX)   /* zlib's avail_in is a 32-bit uInt: larger would be truncated */
 		return -1;
 	if (iscompress) {
 		/** perform compression or encoding   */
@@ -692,18 +703,23 @@ static int zmat_run(const size_t inputsize, unsigned char *inputstr, size_t *out
 			/** zlib (.zip) or gzip (.gz) compression  */
 			if (deflateInit(&zs, (iscompress > 0) ? Z_DEFAULT_COMPRESSION : (-iscompress)) != Z_OK)
 				return -2;
-			buflen[0] = deflateBound(&zs, inputsize);
+			uLong bound = deflateBound(&zs, (uLong)inputsize);
+			if (bound > UINT_MAX) { deflateEnd(&zs); return -1; }
+			buflen[0] = (size_t)bound;
 			*outputbuf = (unsigned char *)malloc(buflen[0]);
 			if (!*outputbuf) { deflateEnd(&zs); return -1; }
-			zs.avail_in = inputsize;			 /* size of input, string + terminator*/
+			zs.avail_in = (uInt)inputsize;		 /* size of input, string + terminator*/
 			zs.next_in = (Bytef *)inputstr;		 /* input char array*/
-			zs.avail_out = buflen[0];			 /* size of output*/
+			zs.avail_out = (uInt)bound;			 /* size of output*/
 			zs.next_out = (Bytef *)(*outputbuf); /*(Bytef *)(); // output char array*/
 			*ret = deflate(&zs, Z_FINISH);
 			*outputsize = zs.total_out;
-			if (*ret != Z_STREAM_END && *ret != Z_OK)
-				return -3;
 			deflateEnd(&zs);
+			if (*ret != Z_STREAM_END) {
+				free(*outputbuf);
+				*outputbuf = NULL;
+				return -3;
+			}
 		} else {
 			return -7;
 		}
@@ -745,75 +761,49 @@ static int zmat_run(const size_t inputsize, unsigned char *inputstr, size_t *out
 	return 0;
 }
 
-static int save_jmsh(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
-	FILE *fp;
-	cJSON *root = NULL, *hdr = NULL, *node = NULL, *face = NULL;
-	char *jsonstr = NULL;
-	int dim[2] = {0, 3}, len[2] = {1, 0};
-	size_t compressedbytes, totalbytes;
-	unsigned char *compressed = NULL, *buf = NULL;
-	int ret = 0, status = 0;
-	root = cJSON_CreateObject();
-	cJSON_AddItemToObject(root, "_DataInfo_", hdr = cJSON_CreateObject());
-	cJSON_AddStringToObject(hdr, "JMeshVersion", "0.5");
-	cJSON_AddStringToObject(hdr, "Comment", "Created by nii2mesh");
-	cJSON_AddItemToObject(root, "MeshVertex3", node = cJSON_CreateObject());
-	cJSON_AddStringToObject(node, "_ArrayType_", "double");
-	dim[0] = npt;
+/* one JMesh array: zlib then base64 */
+static int jmsh_array(cJSON *root, const char *name, const char *type, int n, const void *data, size_t bytes) {
+	cJSON *node = cJSON_CreateObject();
+	int dim[2] = {n, 3}, len[2] = {1, n * 3}, status = 0;
+	size_t zbytes, b64bytes;
+	unsigned char *zipped = NULL, *b64 = NULL;
+	cJSON_AddItemToObject(root, name, node);
+	cJSON_AddStringToObject(node, "_ArrayType_", type);
 	cJSON_AddItemToObject(node, "_ArraySize_", cJSON_CreateIntArray(dim, 2));
 	cJSON_AddStringToObject(node, "_ArrayZipType_", "zlib");
-	len[1] = dim[0] * dim[1];
 	cJSON_AddItemToObject(node, "_ArrayZipSize_", cJSON_CreateIntArray(len, 2));
-	totalbytes = dim[0] * dim[1] * sizeof(pts[0].x);
-	unsigned int *val = (unsigned int *)malloc(totalbytes);
-	if (!val) { fclose(fp); return EXIT_FAILURE; }
-	memcpy(val, &(tris[0].x), totalbytes);
-	for (int i = 0; i < len[1]; i++)
-		val[i]++;
-	ret = zmat_run(totalbytes, (unsigned char *)val, &compressedbytes, (unsigned char **)&compressed, zmZlib, &status, 1);
-	free(val);
-	if (!ret) {
-		ret = zmat_run(compressedbytes, compressed, &totalbytes, (unsigned char **)&buf, zmBase64, &status, 1);
-		cJSON_AddStringToObject(node, "_ArrayZipData_", (char *)buf);
-	}
-	if (compressed) {
-		free(compressed);
-		compressed = NULL;
-	}
-	if (buf) {
-		free(buf);
-		buf = NULL;
-	}
-	cJSON_AddItemToObject(root, "MeshTri3", face = cJSON_CreateObject());
-	cJSON_AddStringToObject(face, "_ArrayType_", "uint32");
-	dim[0] = ntri;
-	cJSON_AddItemToObject(face, "_ArraySize_", cJSON_CreateIntArray(dim, 2));
-	cJSON_AddStringToObject(face, "_ArrayZipType_", "zlib");
-	len[1] = dim[0] * dim[1];
-	cJSON_AddItemToObject(face, "_ArrayZipSize_", cJSON_CreateIntArray(len, 2));
-	totalbytes = dim[0] * dim[1] * sizeof(tris[0].x);
-	ret = zmat_run(totalbytes, (unsigned char *)&(tris[0].x), &compressedbytes, (unsigned char **)&compressed, zmZlib, &status, 1);
-	if (!ret) {
-		ret = zmat_run(compressedbytes, compressed, &totalbytes, (unsigned char **)&buf, zmBase64, &status, 1);
-		cJSON_AddStringToObject(face, "_ArrayZipData_", (char *)buf);
-	}
-	if (compressed)
-		free(compressed);
-	if (buf)
-		free(buf);
-	jsonstr = cJSON_Print(root);
-	if (jsonstr == NULL)
+	int ret = zmat_run(bytes, (unsigned char *)data, &zbytes, &zipped, zmZlib, &status, 1);
+	if (!ret)
+		ret = zmat_run(zbytes, zipped, &b64bytes, &b64, zmBase64, &status, 1);
+	if (!ret && b64)
+		cJSON_AddStringToObject(node, "_ArrayZipData_", (char *)b64);
+	free(zipped);
+	free(b64);
+	return (!ret && b64) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int save_jmsh(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
+	cJSON *root = cJSON_CreateObject(), *hdr = cJSON_CreateObject();
+	cJSON_AddItemToObject(root, "_DataInfo_", hdr);
+	cJSON_AddStringToObject(hdr, "JMeshVersion", "0.5");
+	cJSON_AddStringToObject(hdr, "Comment", "Created by nii2mesh");
+	uint32_t *face = (uint32_t *)mesh_malloc((size_t)ntri * 3, sizeof(uint32_t));
+	memcpy(face, tris, (size_t)ntri * sizeof(vec3i));
+	for (size_t i = 0; i < (size_t)ntri * 3; i++)
+		face[i]++; // JMesh indices are 1-based
+	int ret = jmsh_array(root, "MeshVertex3", "double", npt, pts, (size_t)npt * sizeof(vec3d));
+	if (ret == EXIT_SUCCESS)
+		ret = jmsh_array(root, "MeshTri3", "uint32", ntri, face, (size_t)ntri * sizeof(vec3i));
+	free(face);
+	char *jsonstr = (ret == EXIT_SUCCESS) ? cJSON_Print(root) : NULL;
+	cJSON_Delete(root);
+	if (!jsonstr)
 		return EXIT_FAILURE;
-	fp = fopen(fnm, "wt");
-	if (fp == NULL)
-		return EXIT_FAILURE;
-	fprintf(fp, "%s\n", jsonstr);
-	fclose(fp);
-	if (jsonstr)
-		free(jsonstr);
-	if (root)
-		cJSON_Delete(root);
-	return EXIT_SUCCESS;
+	FILE *fp = fopen(fnm, "wt");
+	if (fp)
+		fprintf(fp, "%s\n", jsonstr);
+	free(jsonstr);
+	return fp ? fclose_status(fp) : EXIT_FAILURE;
 }
 #endif // HAVE_JSON
 #endif // HAVE_ZLIB
@@ -826,96 +816,73 @@ static vec3s vec3d2vec4s(vec3d v) {
 	return (vec3s){.x = (float)v.x, .y = (float)v.y, .z = (float)v.z};
 } // convert float64 to float32
 
-int save_mz3(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt, bool isGz, float *perVertexScalar) {
-	// https://github.com/neurolabusc/surf-ice/tree/master/mz3
+/* MZ3 header https://github.com/neurolabusc/surf-ice/tree/master/mz3 */
 #ifdef _MSC_VER
 #pragma pack(2)
-	struct mz3hdr {
-		uint16_t SIGNATURE, ATTR;
-		uint32_t NFACE, NVERT, NSKIP;
-	};
+struct mz3hdr {
+	uint16_t SIGNATURE, ATTR;
+	uint32_t NFACE, NVERT, NSKIP;
+};
 #pragma pack()
 #else
-	struct __attribute__((__packed__)) mz3hdr {
-		uint16_t SIGNATURE, ATTR;
-		uint32_t NFACE, NVERT, NSKIP;
-	};
+struct __attribute__((__packed__)) mz3hdr {
+	uint16_t SIGNATURE, ATTR;
+	uint32_t NFACE, NVERT, NSKIP;
+};
 #endif
-	bool hasPerVertexScalar = (perVertexScalar != NULL);
-	struct mz3hdr h;
-	h.SIGNATURE = 0x5A4D;
-	h.ATTR = 3; // isFACE +1 isVERT +2
-	if (hasPerVertexScalar)
-		h.ATTR += 8; // isSCALAR +8
-	h.NFACE = ntri;
-	h.NVERT = npt;
-	h.NSKIP = 0;
-	if (!littleEndianPlatform())
-		swap_4bytes(3, &h.NFACE);
-	FILE *fp;
+#define MZ3_SIGNATURE 0x5A4D
+
 #ifdef HAVE_ZLIB
-	gzFile fgz;
-	if (isGz) {
-		fgz = gzopen(fnm, "w");
-		if (!fgz)
-			return EXIT_FAILURE;
-		gzwrite(fgz, &h, sizeof(struct mz3hdr));
-	} else
-#endif
-	{
-		fp = fopen(fnm, "wb");
-		if (fp == NULL)
-			return EXIT_FAILURE;
-		fwrite(&h, sizeof(struct mz3hdr), 1, fp);
+static bool gz_write_all(gzFile f, const void *buf, size_t n) {
+	for (const char *p = (const char *)buf; n;) { // gzwrite takes an unsigned and fails above INT_MAX
+		unsigned c = (n > (1u << 30)) ? (1u << 30) : (unsigned)n;
+		if (gzwrite(f, p, c) != (int)c)
+			return false;
+		p += c;
+		n -= c;
 	}
-	if (!littleEndianPlatform()) {
-		vec3i *trisSwap = (vec3i *)malloc(ntri * sizeof(vec3i));
-		if (!trisSwap) goto mz3_fail;
-		for (int i = 0; i < ntri; i++)
-			trisSwap[i] = tris[i];
-		swap_4bytes(ntri * 3, trisSwap);
-#ifdef HAVE_ZLIB
-		if (isGz)
-			gzwrite(fgz, trisSwap, ntri * sizeof(vec3i));
-		else
+	return true;
+}
 #endif
-			fwrite(trisSwap, ntri * sizeof(vec3i), 1, fp);
-		free(trisSwap);
-	} else {
-#ifdef HAVE_ZLIB
-		if (isGz)
-			gzwrite(fgz, tris, ntri * sizeof(vec3i));
-		else
-#endif
-			fwrite(tris, ntri * sizeof(vec3i), 1, fp);
-	}
-	vec3s *pts32 = (vec3s *)malloc(npt * sizeof(vec3s));
-	if (!pts32) goto mz3_fail;
+
+static int save_mz3(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt, bool isGz) {
+	struct mz3hdr h = {MZ3_SIGNATURE, 3, (uint32_t)ntri, (uint32_t)npt, 0}; // ATTR: isFACE +1 isVERT +2
+	bool swap = !littleEndianPlatform();
+	size_t tbytes = (size_t)ntri * sizeof(vec3i), vbytes = (size_t)npt * sizeof(vec3s);
+	vec3i *t = tris;
+	vec3s *pts32 = (vec3s *)mesh_malloc(npt, sizeof(vec3s));
 	for (int i = 0; i < npt; i++) // double->single precision
 		pts32[i] = vec3d2vec4s(pts[i]);
-	if (!littleEndianPlatform())
-		swap_4bytes(npt * 3, pts32);
+	if (swap) {
+		swap_4bytes(3, &h.NFACE);
+		t = (vec3i *)mesh_malloc(ntri, sizeof(vec3i));
+		memcpy(t, tris, tbytes);
+		swap_4bytes((size_t)ntri * 3, t);
+		swap_4bytes((size_t)npt * 3, pts32);
+	}
+	int ret = EXIT_FAILURE;
 #ifdef HAVE_ZLIB
 	if (isGz) {
-		gzwrite(fgz, pts32, npt * sizeof(vec3s));
-		gzclose(fgz);
+		gzFile fgz = gzopen(fnm, "w");
+		if (fgz) {
+			bool ok = gz_write_all(fgz, &h, sizeof(h)) && gz_write_all(fgz, t, tbytes) && gz_write_all(fgz, pts32, vbytes);
+			ret = (gzclose(fgz) == Z_OK && ok) ? EXIT_SUCCESS : EXIT_FAILURE;
+		}
 	} else
 #endif
 	{
-		fwrite(pts32, npt * sizeof(vec3s), 1, fp);
-		if (hasPerVertexScalar) {
-			fwrite(perVertexScalar, npt * sizeof(float), 1, fp);
+		FILE *fp = fopen(fnm, "wb");
+		if (fp) {
+			fwrite(&h, sizeof(h), 1, fp);
+			fwrite(t, 1, tbytes, fp);
+			fwrite(pts32, 1, vbytes, fp);
+			ret = fclose_status(fp);
 		}
-		fclose(fp);
 	}
+	if (t != tris)
+		free(t);
 	free(pts32);
-	return EXIT_SUCCESS;
-mz3_fail:
-#ifdef HAVE_ZLIB
-	if (isGz) gzclose(fgz); else
-#endif
-	fclose(fp);
-	return EXIT_FAILURE;
+	return ret;
 }
 
 #ifdef HAVE_FORMATS
@@ -940,8 +907,7 @@ static int save_freesurfer(const char *fnm, vec3i *tris, vec3d *pts, int ntri, i
 	}
 	fwrite(&VertexCount, sizeof(int32_t), 1, fp);
 	fwrite(&FaceCount, sizeof(int32_t), 1, fp);
-	vec3s *pts32 = (vec3s *)malloc(npt * sizeof(vec3s));
-	if (!pts32) { fclose(fp); return EXIT_FAILURE; }
+	vec3s *pts32 = (vec3s *)mesh_malloc(npt, sizeof(vec3s));
 	for (int i = 0; i < npt; i++) // double->single precision
 		pts32[i] = vec3d2vec4s(pts[i]);
 	if (littleEndianPlatform())
@@ -949,8 +915,7 @@ static int save_freesurfer(const char *fnm, vec3i *tris, vec3d *pts, int ntri, i
 	fwrite(pts32, npt * sizeof(vec3s), 1, fp);
 	free(pts32);
 	if (littleEndianPlatform()) {
-		vec3i *trisSwap = (vec3i *)malloc(ntri * sizeof(vec3i));
-		if (!trisSwap) { fclose(fp); return EXIT_FAILURE; }
+		vec3i *trisSwap = (vec3i *)mesh_malloc(ntri, sizeof(vec3i));
 		for (int i = 0; i < ntri; i++)
 			trisSwap[i] = tris[i];
 		swap_4bytes(ntri * 3, trisSwap);
@@ -958,8 +923,7 @@ static int save_freesurfer(const char *fnm, vec3i *tris, vec3d *pts, int ntri, i
 		free(trisSwap);
 	} else
 		fwrite(tris, ntri * sizeof(vec3i), 1, fp);
-	fclose(fp);
-	return EXIT_SUCCESS;
+	return fclose_status(fp);
 }
 
 static int save_json(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
@@ -970,13 +934,12 @@ static int save_json(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt
 	fprintf(fp, "\t\"_DataInfo_\":{\n\t\t\"JMeshVersion\":\"0.5\",\n\t\t\"Comment\":\"Created by nii2mesh\"\n\t},\n");
 	fprintf(fp, "\t\"MeshVertex3\":[\n");
 	for (int i = 0; i < npt; i++)
-		fprintf(fp, "[%g,\t%g,\t%g],\n", pts[i].x, pts[i].y, pts[i].z);
+		fprintf(fp, "[%g,\t%g,\t%g]%s\n", pts[i].x, pts[i].y, pts[i].z, (i + 1 < npt) ? "," : "");
 	fprintf(fp, "\t],\n\t\"MeshTri3\":[\n");
 	for (int i = 0; i < ntri; i++)
-		fprintf(fp, "[%d,\t%d,\t%d],\n", tris[i].x + 1, tris[i].y + 1, tris[i].z + 1);
+		fprintf(fp, "[%d,\t%d,\t%d]%s\n", tris[i].x + 1, tris[i].y + 1, tris[i].z + 1, (i + 1 < ntri) ? "," : "");
 	fprintf(fp, "\t]\n}\n");
-	fclose(fp);
-	return EXIT_SUCCESS;
+	return fclose_status(fp);
 }
 
 static int save_off(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
@@ -987,9 +950,8 @@ static int save_off(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	for (int i = 0; i < npt; i++)
 		fprintf(fp, "%g %g %g\n", pts[i].x, pts[i].y, pts[i].z);
 	for (int i = 0; i < ntri; i++)
-		fprintf(fp, "%d %d %d\n", tris[i].x + 1, tris[i].y + 1, tris[i].z + 1);
-	fclose(fp);
-	return EXIT_SUCCESS;
+		fprintf(fp, "3 %d %d %d\n", tris[i].x, tris[i].y, tris[i].z);
+	return fclose_status(fp);
 }
 
 static int save_obj(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
@@ -1000,8 +962,7 @@ static int save_obj(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 		fprintf(fp, "v %g %g %g\n", pts[i].x, pts[i].y, pts[i].z);
 	for (int i = 0; i < ntri; i++)
 		fprintf(fp, "f %d %d %d\n", tris[i].x + 1, tris[i].y + 1, tris[i].z + 1);
-	fclose(fp);
-	return EXIT_SUCCESS;
+	return fclose_status(fp);
 }
 
 static int save_stl(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
@@ -1028,8 +989,7 @@ static int save_stl(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	fwrite(hdr, 80, 1, fp);
 	int32_t nf = ntri;
 	fwrite(&nf, sizeof(int32_t), 1, fp);
-	tfacet *facets = (tfacet *)malloc(ntri * sizeof(tfacet));
-	if (!facets) { fclose(fp); return EXIT_FAILURE; }
+	tfacet *facets = (tfacet *)mesh_malloc(ntri, sizeof(tfacet));
 	vec3s n0 = (vec3s){.x = 0.0, .y = 0.0, .z = 0.0};
 	for (int i = 0; i < ntri; i++) { // double->single precision
 		facets[i].norm = n0;
@@ -1040,8 +1000,7 @@ static int save_stl(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	}
 	fwrite(facets, ntri * sizeof(tfacet), 1, fp);
 	free(facets);
-	fclose(fp);
-	return EXIT_SUCCESS;
+	return fclose_status(fp);
 }
 
 static int save_ply(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
@@ -1078,8 +1037,7 @@ static int save_ply(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	fwrite(vfc, strlen(vfc), 1, fp);
 	fputs("property list uchar int vertex_indices\n", fp);
 	fputs("end_header\n", fp);
-	vec3s *pts32 = (vec3s *)malloc(npt * sizeof(vec3s));
-	if (!pts32) { fclose(fp); return EXIT_FAILURE; }
+	vec3s *pts32 = (vec3s *)mesh_malloc(npt, sizeof(vec3s));
 	for (int i = 0; i < npt; i++) { // double->single precision
 		pts32[i].x = pts[i].x;
 		pts32[i].y = pts[i].y;
@@ -1087,8 +1045,7 @@ static int save_ply(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	}
 	fwrite(pts32, npt * sizeof(vec3s), 1, fp);
 	free(pts32);
-	vec1b3i *tris4 = (vec1b3i *)malloc(ntri * sizeof(vec1b3i));
-	if (!tris4) { fclose(fp); return EXIT_FAILURE; }
+	vec1b3i *tris4 = (vec1b3i *)mesh_malloc(ntri, sizeof(vec1b3i));
 	for (int i = 0; i < ntri; i++) { // double->single precision
 		tris4[i].n = 3;
 		tris4[i].x = tris[i].x;
@@ -1097,124 +1054,83 @@ static int save_ply(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	}
 	fwrite(tris4, ntri * sizeof(vec1b3i), 1, fp);
 	free(tris4);
-	fclose(fp);
+	return fclose_status(fp);
+}
+
+/* one GIfTI <Data> payload: (optionally zlib) then base64 */
+static int gii_data(FILE *fp, const void *data, size_t bytes, bool isGz) {
+	size_t out_len;
+	unsigned char *enc;
+#ifdef HAVE_ZLIB
+	if (isGz) {
+		uLongf destLen = compressBound(bytes);
+		unsigned char *ostream = (unsigned char *)mesh_malloc(destLen, 1);
+		enc = (compress(ostream, &destLen, (const unsigned char *)data, bytes) == Z_OK) ? base64_encode(ostream, destLen, &out_len) : NULL;
+		free(ostream);
+	} else
+#endif
+		enc = base64_encode((const unsigned char *)data, bytes, &out_len);
+	if (!enc)
+		return EXIT_FAILURE;
+	fputs("      <Data>", fp);
+	fwrite(enc, out_len, 1, fp);
+	fputs("</Data>\n", fp);
+	free(enc);
 	return EXIT_SUCCESS;
+}
+
+static void gii_array_header(FILE *fp, const char *type, int n, bool isGz, const char *intent) {
+	fprintf(fp, "   <DataArray  ArrayIndexingOrder=\"RowMajorOrder\"\n"
+		"               DataType=\"%s\"\n"
+		"               Dim0=\"%d\"\n"
+		"               Dim1=\"3\"\n"
+		"               Dimensionality=\"2\"\n"
+		"               Encoding=\"%s\"\n"
+		"               Endian=\"%s\"\n"
+		"               ExternalFileName=\"\"\n"
+		"               ExternalFileOffset=\"\"\n"
+		"               Intent=\"%s\">\n"
+		"      <MetaData>\n"
+		"      </MetaData>\n",
+		type, n, isGz ? "GZipBase64Binary" : "Base64Binary", littleEndianPlatform() ? "LittleEndian" : "BigEndian", intent);
 }
 
 static int save_gii(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt, bool isGz) {
 	// https://www.nitrc.org/projects/gifti/
-	// https://stackoverflow.com/questions/342409/how-do-i-base64-encode-decode-in-c
+#ifndef HAVE_ZLIB
+	isGz = false;
+#endif
 	FILE *fp = fopen(fnm, "wb");
 	if (fp == NULL)
 		return EXIT_FAILURE;
-	fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", fp);
-	fputs("<!DOCTYPE GIFTI SYSTEM \"http://www.nitrc.org/frs/download.php/115/gifti.dtd\">\n", fp);
-	fputs("<GIFTI Version=\"1.0\"  NumberOfDataArrays=\"2\">\n", fp);
-	fputs("   <MetaData>\n", fp);
-	fputs("      <MD>\n", fp);
-	fputs("          <Name><![CDATA[nii2mesh-version]]></Name>\n", fp);
-	fputs("          <Value><![CDATA[nii2mesh, 1 Jan 2022]]></Value>\n", fp);
-	fputs("      </MD>\n", fp);
-	fputs("   </MetaData>\n", fp);
-	fputs("   <LabelTable/>\n", fp);
-	fputs("   <DataArray  ArrayIndexingOrder=\"RowMajorOrder\"\n", fp);
-	fputs("               DataType=\"NIFTI_TYPE_INT32\"\n", fp);
-	char fc[80];
-	sprintf(fc, "               Dim0=\"%d\"\n", ntri);
-	fwrite(fc, strlen(fc), 1, fp);
-	fputs("               Dim1=\"3\"\n", fp);
-	fputs("               Dimensionality=\"2\"\n", fp);
-#ifdef HAVE_ZLIB
-	if (isGz)
-		fputs("               Encoding=\"GZipBase64Binary\"\n", fp);
-	else
-#endif
-		fputs("               Encoding=\"Base64Binary\"\n", fp);
-	if (littleEndianPlatform())
-		fputs("               Endian=\"LittleEndian\"\n", fp);
-	else
-		fputs("               Endian=\"BigEndian\"\n", fp);
-	fputs("               ExternalFileName=\"\"\n", fp);
-	fputs("               ExternalFileOffset=\"\"\n", fp);
-	fputs("               Intent=\"NIFTI_INTENT_TRIANGLE\">\n", fp);
-	fputs("      <MetaData>\n", fp);
-	fputs("      </MetaData>\n", fp);
-	fputs("      <Data>", fp);
-	size_t out_len;
-	unsigned char *fcs;
-#ifdef HAVE_ZLIB
-	if (isGz) {
-		unsigned long srcLen = ntri * sizeof(vec3i);
-		uLongf destLen = compressBound(srcLen);
-		unsigned char *ostream = (unsigned char *)malloc(destLen);
-		if (!ostream) { fclose(fp); return EXIT_FAILURE; }
-		int res = compress(ostream, &destLen, (const unsigned char *)tris, srcLen);
-		if (res != Z_OK)
-			printf("Compression error\n");
-		fcs = base64_encode(ostream, destLen, &out_len);
-		free(ostream);
-	} else
-#endif
-		fcs = base64_encode((const unsigned char *)tris, ntri * sizeof(vec3i), &out_len);
-	fwrite(fcs, out_len, 1, fp);
-	free(fcs);
-	fputs("</Data>\n", fp);
+	fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<!DOCTYPE GIFTI SYSTEM \"http://www.nitrc.org/frs/download.php/115/gifti.dtd\">\n"
+		"<GIFTI Version=\"1.0\"  NumberOfDataArrays=\"2\">\n"
+		"   <MetaData>\n"
+		"      <MD>\n"
+		"          <Name><![CDATA[nii2mesh-version]]></Name>\n"
+		"          <Value><![CDATA[nii2mesh, 1 Jan 2022]]></Value>\n"
+		"      </MD>\n"
+		"   </MetaData>\n"
+		"   <LabelTable/>\n", fp);
+	gii_array_header(fp, "NIFTI_TYPE_INT32", ntri, isGz, "NIFTI_INTENT_TRIANGLE");
+	int ret = gii_data(fp, tris, (size_t)ntri * sizeof(vec3i), isGz);
 	fputs("   </DataArray>\n", fp);
-	fputs("   <DataArray  ArrayIndexingOrder=\"RowMajorOrder\"\n", fp);
-	fputs("               DataType=\"NIFTI_TYPE_FLOAT32\"\n", fp);
-	char vpts[80];
-	sprintf(vpts, "               Dim0=\"%d\"\n", npt);
-	fwrite(vpts, strlen(vpts), 1, fp);
-	fputs("               Dim1=\"3\"\n", fp);
-	fputs("               Dimensionality=\"2\"\n", fp);
-#ifdef HAVE_ZLIB
-	if (isGz)
-		fputs("               Encoding=\"GZipBase64Binary\"\n", fp);
-	else
-#endif
-		fputs("               Encoding=\"Base64Binary\"\n", fp);
-	if (littleEndianPlatform())
-		fputs("               Endian=\"LittleEndian\"\n", fp);
-	else
-		fputs("               Endian=\"BigEndian\"\n", fp);
-	fputs("               ExternalFileName=\"\"\n", fp);
-	fputs("               ExternalFileOffset=\"\"\n", fp);
-	fputs("               Intent=\"NIFTI_INTENT_POINTSET\">\n", fp);
-	fputs("      <MetaData>\n", fp);
-	fputs("      </MetaData>\n", fp);
-	fputs("      <CoordinateSystemTransformMatrix>\n", fp);
-	fputs("         <DataSpace><![CDATA[NIFTI_XFORM_UNKNOWN]]></DataSpace>\n", fp);
-	fputs("         <TransformedSpace><![CDATA[NIFTI_XFORM_UNKNOWN]]></TransformedSpace>\n", fp);
-	fputs("         <MatrixData>1.000000 0.000000 0.000000 0.000000 0.000000 1.000000 0.000000 0.000000 0.000000 0.000000 1.000000 0.000000 0.000000 0.000000 0.000000 1.000000 </MatrixData>\n", fp);
-	fputs("      </CoordinateSystemTransformMatrix>\n", fp);
-	fputs("      <Data>", fp);
-	vec3s *pts32 = (vec3s *)malloc(npt * sizeof(vec3s));
-	if (!pts32) { fclose(fp); return EXIT_FAILURE; }
+	gii_array_header(fp, "NIFTI_TYPE_FLOAT32", npt, isGz, "NIFTI_INTENT_POINTSET");
+	fputs("      <CoordinateSystemTransformMatrix>\n"
+		"         <DataSpace><![CDATA[NIFTI_XFORM_UNKNOWN]]></DataSpace>\n"
+		"         <TransformedSpace><![CDATA[NIFTI_XFORM_UNKNOWN]]></TransformedSpace>\n"
+		"         <MatrixData>1.000000 0.000000 0.000000 0.000000 0.000000 1.000000 0.000000 0.000000 0.000000 0.000000 1.000000 0.000000 0.000000 0.000000 0.000000 1.000000 </MatrixData>\n"
+		"      </CoordinateSystemTransformMatrix>\n", fp);
+	vec3s *pts32 = (vec3s *)mesh_malloc(npt, sizeof(vec3s));
 	for (int i = 0; i < npt; i++) // double->single precision
 		pts32[i] = vec3d2vec4s(pts[i]);
-	unsigned char *vts;
-#ifdef HAVE_ZLIB
-	if (isGz) {
-		unsigned long srcLen = npt * sizeof(vec3s);
-		uLongf destLen = compressBound(srcLen);
-		unsigned char *ostream = (unsigned char *)malloc(destLen);
-		if (!ostream) { free(pts32); fclose(fp); return EXIT_FAILURE; }
-		int res = compress(ostream, &destLen, (const unsigned char *)pts32, srcLen);
-		if (res != Z_OK)
-			printf("Compression error\n");
-		vts = base64_encode(ostream, destLen, &out_len);
-		free(ostream);
-	} else
-#endif
-		vts = base64_encode((const unsigned char *)pts32, npt * sizeof(vec3s), &out_len);
+	if (ret == EXIT_SUCCESS)
+		ret = gii_data(fp, pts32, (size_t)npt * sizeof(vec3s), isGz);
 	free(pts32);
-	fwrite(vts, out_len, 1, fp);
-	free(vts);
-	fputs("</Data>\n", fp);
-	fputs("   </DataArray>\n", fp);
-	fputs("</GIFTI>\n", fp);
-	fclose(fp);
-	return EXIT_SUCCESS;
+	fputs("   </DataArray>\n"
+		"</GIFTI>\n", fp);
+	return (fclose_status(fp) == EXIT_SUCCESS) ? ret : EXIT_FAILURE;
 }
 
 static int save_vtk(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt) {
@@ -1231,8 +1147,7 @@ static int save_vtk(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	char vpts[80];
 	sprintf(vpts, "POINTS %d float\n", npt);
 	fwrite(vpts, strlen(vpts), 1, fp);
-	vec3s *pts32 = (vec3s *)malloc(npt * sizeof(vec3s));
-	if (!pts32) { fclose(fp); return EXIT_FAILURE; }
+	vec3s *pts32 = (vec3s *)mesh_malloc(npt, sizeof(vec3s));
 	for (int i = 0; i < npt; i++) // double->single precision
 		pts32[i] = vec3d2vec4s(pts[i]);
 	if (littleEndianPlatform())
@@ -1242,8 +1157,7 @@ static int save_vtk(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 	char vfac[80];
 	sprintf(vfac, "POLYGONS %d %d\n", ntri, ntri * 4);
 	fwrite(vfac, strlen(vfac), 1, fp);
-	vec4i *tris4 = (vec4i *)malloc(ntri * sizeof(vec4i));
-	if (!tris4) { fclose(fp); return EXIT_FAILURE; }
+	vec4i *tris4 = (vec4i *)mesh_malloc(ntri, sizeof(vec4i));
 	for (int i = 0; i < ntri; i++) { // double->single precision
 		tris4[i].n = 3;
 		tris4[i].x = tris[i].x;
@@ -1254,8 +1168,7 @@ static int save_vtk(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt)
 		swap_4bytes(4 * ntri, tris4);
 	fwrite(tris4, ntri * sizeof(vec4i), 1, fp);
 	free(tris4);
-	fclose(fp);
-	return EXIT_SUCCESS;
+	return fclose_status(fp);
 }
 
 #endif // HAVE_FORMATS
@@ -1285,7 +1198,7 @@ int save_mesh(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt, bool 
 		strncpy(ext, fnm + strlen(basenm), sizeof(ext) - 1);
 	ext[sizeof(ext) - 1] = '\0';
 	if (strstr(ext, ".mz3"))
-		return save_mz3(fnm, tris, pts, ntri, npt, isGz, NULL);
+		return save_mz3(fnm, tris, pts, ntri, npt, isGz);
 #ifdef HAVE_FORMATS
 	else if (strstr(ext, ".gii"))
 		return save_gii(fnm, tris, pts, ntri, npt, isGz);
@@ -1311,23 +1224,23 @@ int save_mesh(const char *fnm, vec3i *tris, vec3d *pts, int ntri, int npt, bool 
 #endif // HAVE_JSON
 #endif // HAVE_ZLIB
 	snprintf(basenm, sizeof(basenm), "%s.mz3", fnm);
-	return save_mz3(basenm, tris, pts, ntri, npt, isGz, NULL);
+	return save_mz3(basenm, tris, pts, ntri, npt, isGz);
 }
 
-static double sform(vec3d p, float srow[4]) {
+static double sform(vec3d p, const float srow[4]) {
 	return (p.x * srow[0]) + (p.y * srow[1]) + (p.z * srow[2]) + srow[3];
 }
 
-void apply_sform(vec3i *t, vec3d *p, int nt, int np, float srow_x[4], float srow_y[4], float srow_z[4]) {
+void apply_sform(vec3i *t, vec3d *p, int nt, int np, const float sto[3][4]) {
 	for (int i = 0; i < np; i++) {
 		vec3d v = p[i];
-		p[i].x = sform(v, srow_x);
-		p[i].y = sform(v, srow_y);
-		p[i].z = sform(v, srow_z);
+		p[i].x = sform(v, sto[0]);
+		p[i].y = sform(v, sto[1]);
+		p[i].z = sform(v, sto[2]);
 	}
-	float det = srow_x[0] * (srow_y[1] * srow_z[2] - srow_y[2] * srow_z[1])
-		- srow_x[1] * (srow_y[0] * srow_z[2] - srow_y[2] * srow_z[0])
-		+ srow_x[2] * (srow_y[0] * srow_z[1] - srow_y[1] * srow_z[0]);
+	float det = sto[0][0] * (sto[1][1] * sto[2][2] - sto[1][2] * sto[2][1])
+		- sto[0][1] * (sto[1][0] * sto[2][2] - sto[1][2] * sto[2][0])
+		+ sto[0][2] * (sto[1][0] * sto[2][1] - sto[1][1] * sto[2][0]);
 	if (det >= 0.0)
 		return; // positive volume
 	// negative volume: we need to reverse the triangle winding
@@ -1336,4 +1249,591 @@ void apply_sform(vec3i *t, vec3d *p, int nt, int np, float srow_x[4], float srow
 		t[i].x = f.y;
 		t[i].y = f.x;
 	}
+}
+
+bool isMz3(const char *fnm) { // last extension is .mz3
+	const char *ext = strrchr(fnm, '.');
+	return ext && strncmp(ext, ".mz3", 4) == 0 && !strpbrk(ext, "/\\");
+}
+
+/* ---- MZ3 reader: a trust boundary.  Counts are capped (MESH_MAX_COUNT) so no size or int
+   product downstream can wrap, reads must be complete, and every face index must name a vertex. */
+#ifdef HAVE_ZLIB
+typedef gzFile mz3file;
+static mz3file mz3_open(const char *fnm) { return gzopen(fnm, "rb"); } // gzread passes uncompressed files through
+static bool mz3_close(mz3file f) { return gzclose(f) == Z_OK; } // a truncated gzip trailer surfaces only here
+static bool mz3_read(mz3file f, void *buf, size_t n) {
+	for (char *p = (char *)buf; n;) { // gzread takes an unsigned and fails above INT_MAX
+		unsigned c = (n > (1u << 30)) ? (1u << 30) : (unsigned)n;
+		if (gzread(f, p, c) != (int)c)
+			return false;
+		p += c;
+		n -= c;
+	}
+	return true;
+}
+#else
+typedef FILE *mz3file;
+static mz3file mz3_open(const char *fnm) { return fopen(fnm, "rb"); }
+static bool mz3_close(mz3file f) { return fclose(f) == 0; }
+static bool mz3_read(mz3file f, void *buf, size_t n) { return fread(buf, 1, n, f) == n; }
+#endif
+
+static bool mz3_skip(mz3file f, uint32_t n) {
+	char buf[4096];
+	while (n) {
+		size_t c = (n < sizeof(buf)) ? n : sizeof(buf);
+		if (!mz3_read(f, buf, c))
+			return false;
+		n -= (uint32_t)c;
+	}
+	return true;
+}
+
+int read_mz3(const char *fnm, vec3d **verts, vec3i **tris, int *nvert, int *ntri) {
+	struct mz3hdr h;
+	mz3file f = mz3_open(fnm);
+	if (!f) {
+		fprintf(stderr, "Unable to open mz3 %s\n", fnm);
+		return EXIT_FAILURE;
+	}
+	if (!mz3_read(f, &h, sizeof(h)) || h.SIGNATURE != MZ3_SIGNATURE || h.NFACE < 1 || h.NVERT < 3 || h.NFACE > MESH_MAX_COUNT || h.NVERT > MESH_MAX_COUNT || !mz3_skip(f, h.NSKIP)) {
+		mz3_close(f);
+		fprintf(stderr, "Not an mz3 mesh with 1..%d faces and 3..%d vertices: %s\n", MESH_MAX_COUNT, MESH_MAX_COUNT, fnm);
+		return EXIT_FAILURE;
+	}
+	vec3i *t = (vec3i *)mesh_malloc(h.NFACE, sizeof(vec3i));
+	vec3s *v32 = (vec3s *)mesh_malloc(h.NVERT, sizeof(vec3s));
+	bool ok = mz3_read(f, t, (size_t)h.NFACE * sizeof(vec3i)) && mz3_read(f, v32, (size_t)h.NVERT * sizeof(vec3s));
+	ok = mz3_close(f) && ok;
+	for (uint32_t i = 0; ok && i < h.NFACE; i++)
+		ok = (uint32_t)t[i].x < h.NVERT && (uint32_t)t[i].y < h.NVERT && (uint32_t)t[i].z < h.NVERT;
+	if (!ok) {
+		free(t);
+		free(v32);
+		fprintf(stderr, "Truncated mz3, or a face names a vertex outside 0..%u: %s\n", h.NVERT - 1, fnm);
+		return EXIT_FAILURE;
+	}
+	vec3d *v = (vec3d *)mesh_malloc(h.NVERT, sizeof(vec3d));
+	for (uint32_t i = 0; i < h.NVERT; i++)
+		v[i] = (vec3d){v32[i].x, v32[i].y, v32[i].z};
+	free(v32);
+	*verts = v;
+	*tris = t;
+	*nvert = (int)h.NVERT;
+	*ntri = (int)h.NFACE;
+	return EXIT_SUCCESS;
+}
+
+/* ---- the pipelines shared by niimath (-mesh, .mz3 input) and nii2mesh ---- */
+
+/* Default isolevels for -i d/m/b: 4-class Otsu (Liao 2001) on a 256-bin histogram of the robust
+   range (2nd..98th percentile, FSL's 1001-bin rule).  The arithmetic is niimath's float path
+   (otsu_thresholds mode 5 + nifti_robust_range) verbatim, so both tools pick the same levels. */
+static void mesh_robust_range(const float *img, int nvox, float *pct2, float *pct98) {
+	float mn = INFINITY, mx = -INFINITY;
+	size_t nZero = 0, nExcluded = 0;
+	for (int i = 0; i < nvox; i++) {
+		if (!(img[i] >= -DBL_MAX && img[i] <= DBL_MAX)) { nExcluded++; continue; }   /* finite, even under -ffast-math */
+		if (img[i] == 0.0) nZero++;
+		mn = fmin(img[i], mn);
+		mx = fmax(img[i], mx);
+	}
+	if ((nZero > 0) && (mn > 0.0)) mn = 0.0;
+	*pct2 = mn;
+	*pct98 = mx;
+	size_t nIncluded = (size_t)nvox - nExcluded, n2pct = round(nIncluded * 0.02);
+	float span = mx - mn;
+	if (!(mn < mx) || n2pct < 1 || nIncluded < 100 || !(span <= DBL_MAX)) return;
+	enum { nBins = 1001 };
+	float scl = (nBins - 1) / span;
+	if (!(scl <= FLT_MAX)) return;   /* span below ~3e-36: scl is +Inf and every bin NaN */
+	size_t hist[nBins] = {0};
+	for (int i = 0; i < nvox; i++) {
+		if (!(img[i] >= -DBL_MAX && img[i] <= DBL_MAX)) continue;
+		int b = (int)round((img[i] - mn) * scl);
+		hist[b < 0 ? 0 : (b >= nBins ? nBins - 1 : b)]++;
+	}
+	size_t n = 0, lo = 0;
+	while (n < n2pct) n += hist[lo++];
+	lo--;
+	n = 0;
+	int hi = nBins;
+	while (n < n2pct) n += hist[--hi];
+	if ((int)lo == hi) {   /* most voxels share one bin: widen to the nearest occupied ones */
+		int ok = -1;
+		while (ok != 0) {
+			if (lo > 0 && hist[--lo] > 0) ok = 0;
+			if (ok != 0 && hi < nBins - 1 && hist[++hi] > 0) ok = 0;
+			if (lo == 0 && hi == nBins - 1) ok = 0;
+		}
+	}
+	*pct2 = lo / scl + mn;
+	*pct98 = hi / scl + mn;
+}
+int mesh_isolevels(const float *img, int nvox, float lev[3]) {
+	float mn, mx;
+	mesh_robust_range(img, nvox, &mn, &mx);
+	float span = mx - mn;
+	if (!(mn < mx) || !(span <= DBL_MAX)) return 1;   /* no variability */
+	enum { nBin = 256 };
+	float scl = (nBin - 1) / span;
+	if (!(scl <= FLT_MAX)) return 1;
+	int H[nBin] = {0};
+	for (int i = 0; i < nvox; i++) {
+		if (!(img[i] >= -DBL_MAX && img[i] <= DBL_MAX)) continue;
+		int idx = (int)round((img[i] - mn) * scl);
+		H[MAX(MIN(idx, nBin - 1), 0)]++;
+	}
+	double Sum = 0.0, *P = (double *)mesh_malloc(nBin * nBin, sizeof(double)), *S = (double *)mesh_malloc(nBin * nBin, sizeof(double));
+	for (int v = 0; v < nBin; v++) Sum += H[v];
+	P[0] = H[0];
+	S[0] = H[0];
+	for (int v = 1; v < nBin; v++) {
+		double Prob = H[v] / Sum;
+		P[v] = P[v - 1] + Prob;
+		S[v] = S[v - 1] + (v + 1) * Prob;
+	}
+	for (int u = 1; u < nBin; u++)
+		for (int v = u; v < nBin; v++) {
+			P[u * nBin + v] = P[v] - P[u - 1];
+			S[u * nBin + v] = S[v] - S[u - 1];
+		}
+	for (int u = 0; u < nBin; u++)   /* Liao eq. 29 */
+		for (int v = u; v < nBin; v++)
+			if (P[u * nBin + v] != 0) P[u * nBin + v] = (S[u * nBin + v] * S[u * nBin + v]) / P[u * nBin + v];
+	int lo = nBin / 4, mi = nBin / 2, hi = (3 * nBin) / 4;
+	double best = P[lo] + P[(lo + 1) * nBin + mi] + P[(mi + 1) * nBin + hi] + P[(hi + 1) * nBin + nBin - 1];
+	for (int l = 0; l < nBin - 3; l++)
+		for (int m = l + 1; m < nBin - 2; m++)
+			for (int h = m + 1; h < nBin - 1; h++) {
+				double v = P[l] + P[(l + 1) * nBin + m] + P[(m + 1) * nBin + h] + P[(h + 1) * nBin + nBin - 1];
+				if (v > best) { lo = l; mi = m; hi = h; best = v; }
+			}
+	free(P);
+	free(S);
+	lev[0] = lo / scl + mn;
+	lev[1] = mi / scl + mn;
+	lev[2] = hi / scl + mn;
+	return 0;
+}
+
+int mesh_parse_opt(MeshOpts *o, const char *flag, const char *val) {
+	if (strlen(flag) != 2 || flag[0] != '-')
+		return 0;
+	switch (flag[1]) {
+	case 'b': o->fillBubbles = atoi(val); break;
+	case 'l': o->onlyLargest = atoi(val); break;
+	case 'n':
+		o->engine = atoi(val);
+#ifndef HAVE_QUADRIC2
+		if (o->engine) {
+			fprintf(stderr, "-n 1 needs a build with the half-edge simplifier (Q2=1 make / -DENABLE_QUADRIC2=ON)\n");
+			return -1;
+		}
+#endif
+		break;
+	case 'o': o->originalMC = atoi(val); break;
+	case 'p': o->preSmooth = atoi(val) > 0; break;
+	case 'q': o->quality = atoi(val); break;
+	case 'r':
+		o->reduceFraction = atof(val);
+		if (!(o->reduceFraction > 0.0f && o->reduceFraction <= 1.0f)) {
+			fprintf(stderr, "Mesh reduction factor should be > 0 and <= 1 (1 = no simplification).\n");
+			return -1;
+		}
+		break;
+	case 's': o->postSmooth = atoi(val); break;
+	case 'v': o->verbose = atoi(val); break;
+	default: return 0;
+	}
+	return 1;
+}
+
+/* the tail of every pipeline: smooth, simplify, save; frees the mesh */
+#define MESH_WRITE_FAILED 2   /* distinct from "nothing to mesh", so the atlas can tell them apart */
+static int mesh_finish(vec3d *pts, vec3i *tris, int npt, int ntri, const MeshOpts *o, const char *outnm) {
+	double startTime = clockMsec();
+	if (o->postSmooth > 0) {
+		laplacian_smoothHC(pts, tris, npt, ntri, 0.1, 0.5, o->postSmooth, true, (o->quality > 1));
+		if (o->verbose) {
+			printfx("post-smooth: %ld ms\n", timediff(startTime, clockMsec()));
+			mesh_report(tris, pts, ntri, npt, "mesh check (smoothed)");
+		}
+		startTime = clockMsec();
+	}
+	/* -r 1 means untouched; the lossless finish rides -q 2 inside the simplification */
+	if (o->targetFaces > 0 ? o->targetFaces < ntri : o->reduceFraction < 1.0) {
+		int startVert = npt;
+		int startTri = ntri;
+		int target = o->targetFaces > 0 ? o->targetFaces : (int)round((float)ntri * o->reduceFraction);
+		mesh_simplify(&pts, &tris, &npt, &ntri, target, o->quality, o->engine, o->verbose);
+		if (o->verbose) {
+			printfx("simplify vertices %d->%d triangles %d->%d (r = %g): %ld ms\n", startVert, npt, startTri, ntri, (float)ntri / (float)startTri, timediff(startTime, clockMsec()));
+			mesh_report(tris, pts, ntri, npt, "mesh check (simplified)");
+		}
+		startTime = clockMsec();
+	}
+	int ret = save_mesh(outnm, tris, pts, ntri, npt, (o->quality > 0));
+	if (ret != EXIT_SUCCESS) {
+		fprintf(stderr, "Unable to write mesh %s\n", outnm);
+		ret = MESH_WRITE_FAILED;
+	}
+	else if (o->verbose)
+		printfx("save to disk: %ld ms\n", timediff(startTime, clockMsec()));
+	free(tris);
+	free(pts);
+	return ret;
+}
+
+int mesh_volume(float *img, const int dim[3], const float sto[3][4], const MeshOpts *o, const char *outnm) {
+	vec3d *pts = NULL;
+	vec3i *tris = NULL;
+	int ntri, npt;
+	if (meshify(img, dim, o->originalMC, o->isolevel, &tris, &pts, &ntri, &npt, o->preSmooth, o->onlyLargest, o->fillBubbles, o->verbose) != EXIT_SUCCESS)
+		return EXIT_FAILURE;
+	apply_sform(tris, pts, ntri, npt, sto);
+	if (o->verbose)
+		mesh_report(tris, pts, ntri, npt, "mesh check (marching cubes)");
+	return mesh_finish(pts, tris, npt, ntri, o, outnm);
+}
+
+/* Faces on the same three vertices.  A same-winding copy is deleted.  Opposite-winding pairs are
+   joined into components across edges no other face uses; a component is kept (one copy each) if
+   it is a closed doubled shell or meets the rest of the mesh on an edge of odd valence, else it is
+   a zero-volume pocket and goes whole (mni152_2009.mz3: 41 pairs, edges of 2 or 4).  Kept copies
+   are oriented by BFS from their neighbours, and orphaned vertices are dropped.  O(n), no qsort. */
+static size_t hash3(int a, int b, int c, size_t mask) { return (((size_t)a * 73856093u) ^ ((size_t)b * 19349663u) ^ ((size_t)c * 83492791u)) & mask; }
+static void sort3(int v[3]) {
+	int t;
+	if (v[0] > v[1]) { t = v[0]; v[0] = v[1]; v[1] = t; }
+	if (v[1] > v[2]) { t = v[1]; v[1] = v[2]; v[2] = t; }
+	if (v[0] > v[1]) { t = v[0]; v[0] = v[1]; v[1] = t; }
+}
+static int tri_edge_dir(vec3i f, int lo, int hi) {
+	int v[3] = { f.x, f.y, f.z };
+	for (int e = 0; e < 3; e++) {
+		int a = v[e], b = v[(e + 1) % 3];
+		if (a == lo && b == hi) return 1;
+		if (a == hi && b == lo) return -1;
+	}
+	return 0;
+}
+/* Edges of the opposite-winding reps: open addressing on the sorted pair, key -1 = empty */
+typedef struct { size_t mask; int64_t *key; int *pair_cnt, *other_cnt, *other_dir, *ep0, *ep1; } DupEdges;
+static size_t dup_slot(const DupEdges *E, int a, int b) {   /* the edge's slot, or the empty slot it would take */
+	int lo = MIN(a, b), hi = MAX(a, b);
+	int64_t key = (int64_t)lo * INT_MAX + hi;
+	size_t h = hash3(lo, hi, 0, E->mask);
+	while (E->key[h] >= 0 && E->key[h] != key) h = (h + 1) & E->mask;
+	return h;
+}
+static void flip_tri(vec3i *t) { int s = t->y; t->y = t->z; t->z = s; }
+/* A kept rep beside exactly one unique face (and no other rep) takes that face's orientation and seeds the BFS */
+static void dup_seed(const DupEdges *E, vec3i *tris, const int *pidx, int p, uint8_t *vis, int *q, int *qt) {
+	vec3i *t = &tris[pidx[p]];
+	int v[3] = { t->x, t->y, t->z }, votes = 0, has_seed = 0;
+	for (int e = 0; e < 3; e++) {
+		int a = v[e], b = v[(e + 1) % 3];
+		size_t h = dup_slot(E, a, b);
+		if (E->other_cnt[h] == 1 && E->pair_cnt[h] == 1) { has_seed = 1; votes += ((a < b) ? 1 : -1) * E->other_dir[h]; }
+	}
+	if (!has_seed) return;
+	if (votes > 0) flip_tri(t);
+	vis[p] = 1; q[(*qt)++] = p;
+}
+static int drop_duplicate_faces(vec3i *tris, int ntri, vec3d *pts, int *npt) {
+	size_t cap = 1;
+	while (cap < 2 * (size_t)ntri) cap <<= 1;
+	int *slot = (int *)mesh_malloc(cap, sizeof(int)), npair = 0, nout = 0;
+	uint8_t *state = (uint8_t *)mesh_calloc(ntri, 1); /* 0: unique, 1: dropped, 2: opposite-winding group rep */
+	memset(slot, -1, cap * sizeof(int));
+	for (int t = 0; t < ntri; t++) {
+		int k[3] = { tris[t].x, tris[t].y, tris[t].z };
+		sort3(k);
+		for (size_t h = hash3(k[0], k[1], k[2], cap - 1);; h = (h + 1) & (cap - 1)) {
+			int u = slot[h];
+			if (u < 0) { slot[h] = t; break; }
+			int m[3] = { tris[u].x, tris[u].y, tris[u].z };
+			sort3(m);
+			if (m[0] != k[0] || m[1] != k[1] || m[2] != k[2]) continue;
+			int a = tris[t].x, b = tris[t].y;
+			bool same = (tris[u].x == a && tris[u].y == b) || (tris[u].y == a && tris[u].z == b) || (tris[u].z == a && tris[u].x == b);
+			state[t] = 1;
+			if (!same && state[u] == 0) { state[u] = 2; npair++; }
+			break;
+		}
+	}
+	if (npair) {   /* decide per connected component of opposite-winding reps, then BFS-orient kept reps */
+		DupEdges E;
+		size_t ecap = 1;
+		while (ecap < 8 * (size_t)npair) ecap <<= 1;
+		E.mask = ecap - 1;
+		E.key = (int64_t *)mesh_malloc(ecap, sizeof(int64_t));
+		E.pair_cnt = (int *)mesh_calloc(ecap, sizeof(int));
+		E.other_cnt = (int *)mesh_calloc(ecap, sizeof(int));
+		E.other_dir = (int *)mesh_calloc(ecap, sizeof(int));
+		E.ep0 = (int *)mesh_malloc(ecap, sizeof(int));
+		E.ep1 = (int *)mesh_malloc(ecap, sizeof(int));
+		int *pidx = (int *)mesh_malloc(npair, sizeof(int)), *puf = (int *)mesh_malloc(npair, sizeof(int));
+		for (size_t i = 0; i < ecap; i++) { E.key[i] = -1; E.ep0[i] = E.ep1[i] = -1; }
+		for (int t = 0, p = 0; t < ntri; t++) if (state[t] == 2) { pidx[p] = t; puf[p] = p; p++; }
+		for (int p = 0; p < npair; p++) {
+			int t = pidx[p], v[3] = { tris[t].x, tris[t].y, tris[t].z };
+			for (int e = 0; e < 3; e++) {
+				int a = v[e], b = v[(e + 1) % 3];
+				size_t h = dup_slot(&E, a, b);
+				if (E.key[h] < 0) { E.key[h] = (int64_t)MIN(a, b) * INT_MAX + MAX(a, b); E.ep0[h] = p; }
+				else if (E.ep1[h] < 0) E.ep1[h] = p;
+				E.pair_cnt[h]++;
+			}
+		}
+		for (int t = 0; t < ntri; t++) {
+			if (state[t] != 0) continue;
+			int v[3] = { tris[t].x, tris[t].y, tris[t].z };
+			for (int e = 0; e < 3; e++) {
+				int a = v[e], b = v[(e + 1) % 3];
+				size_t h = dup_slot(&E, a, b);
+				if (E.key[h] >= 0) { E.other_cnt[h]++; E.other_dir[h] += (a < b) ? 1 : -1; }
+			}
+		}
+		/* join components only across pure manifold candidate edges (other_cnt == 0 && pair_cnt == 2),
+		   so a candidate at a non-manifold junction cannot drag an attached pocket into a shell */
+		for (size_t h = 0; h < ecap; h++)
+			if (E.key[h] >= 0 && E.other_cnt[h] == 0 && E.pair_cnt[h] == 2) mc_union(puf, E.ep0[h], E.ep1[h]);
+		/* two-step decision: first keep components forced by an unambiguous odd boundary
+		   (pair_cnt == 1) or closed doubled shells (all_closed), updating other_cnt so attached
+		   pockets at a shared junction see the resolved even valence; then decide the rest */
+		uint8_t *has_unambig = (uint8_t *)mesh_calloc(npair, 1), *all_closed = (uint8_t *)mesh_malloc(npair, 1);
+		uint8_t *keep_comp = (uint8_t *)mesh_calloc(npair, 1), *vis = (uint8_t *)mesh_calloc(npair, 1);
+		int *q = (int *)mesh_malloc(npair, sizeof(int)), qh = 0, qt = 0;
+		memset(all_closed, 1, (size_t)npair);
+		for (int p = 0; p < npair; p++) {
+			int r = mc_find(puf, p), t = pidx[p], v[3] = { tris[t].x, tris[t].y, tris[t].z };
+			for (int e = 0; e < 3; e++) {
+				size_t h = dup_slot(&E, v[e], v[(e + 1) % 3]);
+				if ((E.other_cnt[h] & 1) && E.pair_cnt[h] == 1) has_unambig[r] = 1;
+				if (E.pair_cnt[h] < 2) all_closed[r] = 0;
+			}
+		}
+		for (int p = 0; p < npair; p++) {
+			int r = mc_find(puf, p);
+			if (!(has_unambig[r] || all_closed[r])) continue;
+			keep_comp[r] = 1;
+			state[pidx[p]] = 0;
+			dup_seed(&E, tris, pidx, p, vis, q, &qt);
+		}
+		for (int p = 0; p < npair; p++) {   /* step-one reps become ordinary faces for step two */
+			if (state[pidx[p]] != 0) continue;
+			int t = pidx[p], v[3] = { tris[t].x, tris[t].y, tris[t].z };
+			for (int e = 0; e < 3; e++) {
+				int a = v[e], b = v[(e + 1) % 3];
+				size_t h = dup_slot(&E, a, b);
+				E.other_cnt[h]++;
+				E.other_dir[h] += (a < b) ? 1 : -1;
+				E.pair_cnt[h]--;
+			}
+		}
+		for (int p = 0; p < npair; p++) {
+			int r = mc_find(puf, p), t = pidx[p], v[3] = { tris[t].x, tris[t].y, tris[t].z };
+			if (!keep_comp[r])
+				for (int e = 0; e < 3; e++) if (E.other_cnt[dup_slot(&E, v[e], v[(e + 1) % 3])] & 1) keep_comp[r] = 1;
+		}
+		for (int p = 0; p < npair; p++) {
+			int t = pidx[p];
+			if (state[t] == 0) continue;
+			if (!keep_comp[mc_find(puf, p)]) { state[t] = 1; continue; }
+			state[t] = 0;
+			dup_seed(&E, tris, pidx, p, vis, q, &qt);
+		}
+		for (int seed = -1; ; ) {
+			while (qh < qt) {
+				int u = q[qh++], tu = pidx[u], v[3] = { tris[tu].x, tris[tu].y, tris[tu].z };
+				for (int e = 0; e < 3; e++) {
+					int a = v[e], b = v[(e + 1) % 3];
+					size_t h = dup_slot(&E, a, b);
+					if (E.ep1[h] < 0) continue;
+					int nb = (E.ep0[h] == u) ? E.ep1[h] : E.ep0[h];
+					if (vis[nb] || state[pidx[nb]] != 0 || mc_find(puf, nb) != mc_find(puf, u)) continue;
+					if (((a < b) ? 1 : -1) == tri_edge_dir(tris[pidx[nb]], MIN(a, b), MAX(a, b))) flip_tri(&tris[pidx[nb]]);
+					vis[nb] = 1; q[qt++] = nb;
+				}
+			}
+			for (seed++; seed < npair; seed++)
+				if (state[pidx[seed]] == 0 && !vis[seed]) { vis[seed] = 1; q[qt++] = seed; break; }
+			if (seed >= npair) break;
+		}
+		free(q); free(vis); free(has_unambig); free(all_closed); free(keep_comp); free(pidx); free(puf);
+		free(E.key); free(E.pair_cnt); free(E.other_cnt); free(E.other_dir); free(E.ep0); free(E.ep1);
+	}
+	for (int t = 0; t < ntri; t++)
+		if (state[t] == 0) tris[nout++] = tris[t];
+	free(slot);
+	free(state);
+	if (nout < ntri) {   /* drop vertices only the removed faces used */
+		int *remap = (int *)mesh_malloc(*npt, sizeof(int)), np = 0;
+		memset(remap, -1, (size_t)*npt * sizeof(int));
+		for (int t = 0; t < nout; t++) remap[tris[t].x] = remap[tris[t].y] = remap[tris[t].z] = 0;
+		for (int i = 0; i < *npt; i++) if (!remap[i]) { remap[i] = np; pts[np++] = pts[i]; }
+		for (int t = 0; t < nout; t++) { tris[t].x = remap[tris[t].x]; tris[t].y = remap[tris[t].y]; tris[t].z = remap[tris[t].z]; }
+		*npt = np;
+		free(remap);
+	}
+	return nout;
+}
+
+int mesh_arrays(vec3d *pts, vec3i *tris, int npt, int ntri, const MeshOpts *o, const char *outnm) {
+	if (o->verbose)
+		mesh_report(tris, pts, ntri, npt, "mesh check (input)");
+	int nin = ntri;
+	ntri = drop_duplicate_faces(tris, ntri, pts, &npt);
+	if (ntri < 1) {
+		fprintf(stderr, "Every face is a duplicate\n");
+		free(tris);
+		free(pts);
+		return EXIT_FAILURE;
+	}
+	if (ntri < nin && o->verbose)
+		printfx("removed %d duplicate faces\n", nin - ntri);
+	return mesh_finish(pts, tris, npt, ntri, o, outnm);
+}
+
+int mesh_file(const char *innm, const char *outnm, const MeshOpts *o) {
+	vec3d *pts = NULL;
+	vec3i *tris = NULL;
+	int ntri, npt;
+	if (read_mz3(innm, &pts, &tris, &npt, &ntri) != EXIT_SUCCESS)
+		return EXIT_FAILURE;
+	return mesh_arrays(pts, tris, npt, ntri, o, outnm);
+}
+
+#define MESH_MAX_LABEL 65535 /* each label is a pass over the volume: more is a mistaken image, not an atlas */
+#define MESH_LABEL_LEN 32
+
+int mesh_atlas(const float *img, const int dim[3], const float sto[3][4], const char *labelFile, MeshOpts o, const char *outnm) {
+	if ((int64_t)dim[0] * dim[1] * dim[2] > INT_MAX || dim[0] < 1 || dim[1] < 1 || dim[2] < 1)
+		return EXIT_FAILURE;
+	int nvox = dim[0] * dim[1] * dim[2];
+	float mx = -FLT_MAX;
+	for (int i = 0; i < nvox; i++)
+		if (img[i] > mx) // NaN never is
+			mx = img[i];
+	if (!(mx >= 1.0f && mx <= MESH_MAX_LABEL)) {
+		fprintf(stderr, "intensity range not consistent with an indexed atlas (maximum %g, expected 1..%d)\n", mx, MESH_MAX_LABEL);
+		return EXIT_FAILURE;
+	}
+	int nLabel = (int)mx;
+	/* one pass records each present label's tight bbox, so absent IDs cost nothing and present
+	   ones only allocate/smooth/march their own subvolume instead of the full atlas */
+	int (*bbox)[6] = (int (*)[6])mesh_malloc(nLabel + 1, sizeof(*bbox));
+	for (int i = 0; i <= nLabel; i++) {
+		bbox[i][0] = bbox[i][1] = bbox[i][2] = INT_MAX;
+		bbox[i][3] = bbox[i][4] = bbox[i][5] = -1;
+	}
+	int nx = dim[0], ny = dim[1], nz = dim[2];
+	for (int z = 0, j = 0; z < nz; z++)
+		for (int y = 0; y < ny; y++)
+			for (int x = 0; x < nx; x++, j++) {
+				float v = img[j];
+				if (!(v > 0.5f && v < nLabel + 0.5f)) continue;
+				int i = (int)(v + 0.5f);
+				if ((v > i - 0.5f) && (v < i + 0.5f)) {
+					int *b = bbox[i];
+					if (x < b[0]) b[0] = x;
+					if (x > b[3]) b[3] = x;
+					if (y < b[1]) b[1] = y;
+					if (y > b[4]) b[4] = y;
+					if (z < b[2]) b[2] = z;
+					if (z > b[5]) b[5] = z;
+				}
+			}
+	char(*names)[MESH_LABEL_LEN] = (char(*)[MESH_LABEL_LEN])mesh_calloc(nLabel + 1, MESH_LABEL_LEN);   /* "" = unnamed */
+	if (strcmp("1", labelFile) != 0) { // "index;name" per line
+		FILE *fp = fopen(labelFile, "rt");
+		if (fp == NULL)
+			printfx("Unable to find atlas names '%s'\n", labelFile);
+		else {
+			char str[1024];
+			while (fgets(str, sizeof(str), fp)) {
+				char *index = strtok(str, ";"), *name = strtok(NULL, ";");
+				if (!index || !name)
+					continue;
+				int i = atoi(index);
+				if ((i < 0) || (i > nLabel))
+					continue;
+				snprintf(names[i], MESH_LABEL_LEN, "%s", name);   /* the ".k<id>" suffix is added whole when naming the file */
+				for (char *c = names[i]; *c; c++) // remove illegal characters, e.g. 'PACo/Pir' -> 'PACo-Pir'
+					if ((signed char)*c < 1 || strchr(" ,/\\%*\t\n\v\r", *c))
+						*c = '-';
+			}
+			fclose(fp);
+		}
+	}
+	char *basenm = (char *)mesh_malloc(strlen(outnm) + 1, 1);
+	strcpy(basenm, outnm);
+	strip_ext(basenm); // ~/file.gii -> ~/file
+	const char *ext = outnm + strlen(basenm);
+	o.onlyLargest = false;
+	o.isolevel = 0.5;
+	int nOK = 0, nBad = 0;
+#pragma omp parallel for reduction(+ : nOK, nBad) schedule(dynamic)
+	for (int i = 1; i <= nLabel; i++) {
+		printfx("%d/%d\n", i, nLabel);
+		if (bbox[i][3] < 0) {
+			printfx("Skipping %d: no voxels with this intensity\n", i);
+			continue;
+		}
+		int pad = o.preSmooth ? 3 : 2, minDim = o.preSmooth ? 5 : 2;
+		int c0[3], c1[3], cdim[3];
+		for (int d = 0; d < 3; d++) {
+			c0[d] = MAX(0, bbox[i][d] - pad);
+			c1[d] = MIN(dim[d] - 1, bbox[i][3 + d] + pad);
+			int want = MIN(dim[d], minDim);
+			if (c1[d] - c0[d] + 1 < want) {
+				c1[d] = MIN(dim[d] - 1, c0[d] + want - 1);
+				if (c1[d] - c0[d] + 1 < want) c0[d] = MAX(0, c1[d] - want + 1);
+			}
+			cdim[d] = c1[d] - c0[d] + 1;
+		}
+		size_t cnvox = (size_t)cdim[0] * cdim[1] * cdim[2];
+		float *imgbinary = (float *)mesh_malloc(cnvox, sizeof(float));
+		int n1 = 0;
+		float lo = i - 0.5f;
+		float hi = i + 0.5f;
+		size_t dst = 0;
+		for (int z = c0[2]; z <= c1[2]; z++)
+			for (int y = c0[1]; y <= c1[1]; y++) {
+				const float *src = img + ((size_t)z * ny + y) * nx + c0[0];
+				for (int x = 0; x < cdim[0]; x++) {
+					int n = (src[x] > lo) && (src[x] < hi);
+					imgbinary[dst++] = (float)n;
+					n1 += n;
+				}
+			}
+		if (n1 > 0) {
+			float csto[3][4];
+			for (int r = 0; r < 3; r++) {
+				csto[r][0] = sto[r][0];
+				csto[r][1] = sto[r][1];
+				csto[r][2] = sto[r][2];
+				csto[r][3] = sto[r][3] + sto[r][0] * c0[0] + sto[r][1] * c0[1] + sto[r][2] * c0[2];
+			}
+			size_t len = strlen(basenm) + strlen(names[i]) + strlen(ext) + 16;
+			char *outi = (char *)mesh_malloc(len, 1);
+			if (names[i][0])
+				snprintf(outi, len, "%s%s.k%d%s", basenm, names[i], i, ext);
+			else
+				snprintf(outi, len, "%s%d%s", basenm, i, ext);
+			int ret = mesh_volume(imgbinary, cdim, csto, &o, outi);
+			nOK += (ret == EXIT_SUCCESS);
+			nBad += (ret == MESH_WRITE_FAILED);
+			free(outi);
+		}
+		free(imgbinary);
+	}
+	free(basenm);
+	free(names);
+	free(bbox);
+	printfx("Converted %d regions of interest\n", nOK);
+	return (nOK && !nBad) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

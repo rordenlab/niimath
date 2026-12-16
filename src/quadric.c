@@ -28,17 +28,22 @@
 #include "meshify.h"
 #include <float.h> //FLT_EPSILON, DBL_EPSILON
 #include <limits.h>
+#ifdef __cplusplus   /* nii2mesh builds this file as C++ (em++, g++) */
+#define restrict __restrict
+#endif
 
 typedef double TSymetricMatrix[10];
-struct TRef{
-	int tid,tvertex;
-};
+typedef uint32_t TRef;
+/* tid < 2^30: every face count is capped at MESH_MAX_COUNT (INT_MAX/9) */
+#define REF_MAKE(tid, tv) (((uint32_t)(tid) << 2) | (uint32_t)(tv))
+#define REF_TID(r) ((int)((r) >> 2))
+#define REF_TV(r) ((int)((r) & 3u))
 struct TVertex { vec3d p;int tstart,tcount;TSymetricMatrix q;int border;};
 struct TTriangle{
-	int v[3];
 	double err[4];
-	bool dirty, deleted;
-	vec3d n;
+	int v[3];
+	float n[3];
+	uint8_t dirty, deleted;
 };
 
 void symMat1(TSymetricMatrix ret, double c){
@@ -142,7 +147,7 @@ double calculate_error(int id_v1, int id_v2, vec3d *p_result, struct TVertex ver
 #define MAX(a,b) (((a)>(b))?(a):(b))
 #endif
 
-void update_mesh(int iteration, struct TTriangle triangles[], struct TVertex vertices[], struct TRef refs[], int *nrefs, int* nTri, int* nVert) {
+void update_mesh(int iteration, struct TTriangle triangles[], struct TVertex vertices[], TRef refs[], int *nrefs, int* nTri, int* nVert) {
 	if (iteration>0) { // compact triangles
 		int dst = 0;
 		for (int i = 0; i < *nTri; i++) {
@@ -172,8 +177,7 @@ void update_mesh(int iteration, struct TTriangle triangles[], struct TVertex ver
 		struct TTriangle *t=&triangles[i];
 		loopj(0,3) {
 			struct TVertex* v=&vertices[t->v[j]];
-			refs[v->tstart+v->tcount].tid=i;
-			refs[v->tstart+v->tcount].tvertex=j;
+			refs[v->tstart+v->tcount]=REF_MAKE(i, j);
 			v->tcount++;
 		}
 	}
@@ -188,31 +192,27 @@ void update_mesh(int iteration, struct TTriangle triangles[], struct TVertex ver
 	//std::vector<int> vcount,vids;
 	loopi(0,*nVert)
 		vertices[i].border=0;
-	int *vids = (int *)malloc(*nVert * sizeof(int));
-	int *vcount = (int *)malloc(*nVert * sizeof(int));
+	/* a border vertex has a neighbour it shares exactly one face with.  Neighbour counts live in a
+	   per-vertex-id array, reset after each fan: O(valence), where scanning a list of unique ids was
+	   O(valence^2) and hung on a hub vertex (one shared by 100k faces: minutes) */
+	int *vids = (int *)mesh_malloc(*nVert, sizeof(int));
+	int *vcount = (int *)mesh_calloc(*nVert, sizeof(int));
 	loopi(0,*nVert) {
 		int nvcount = 0;
 		struct TVertex* v=&vertices[i];
 		loopj(0,v->tcount) {
-			int k=refs[v->tstart+j].tid;
-			struct TTriangle *t=&triangles[k];
+			struct TTriangle *t=&triangles[REF_TID(refs[v->tstart+j])];
 			loopk(0,3) {
-				int ofs=0,id=t->v[k];
-				while(ofs < nvcount) {
-					if(vids[ofs]==id)break;
-					ofs++;
-				}
-				if(ofs == nvcount && nvcount < *nVert) {
-					vcount[nvcount] = 1;
-					vids[nvcount] = id;
-					nvcount++;
-				}
-				else
-					vcount[ofs]++;
+				int id=t->v[k];
+				if (vcount[id]++ == 0)
+					vids[nvcount++] = id;
 			}
 		}
-		loopj(0,nvcount) if(vcount[j]==1)
-			vertices[vids[j]].border=1;
+		loopj(0,nvcount) {
+			if(vcount[vids[j]]==1)
+				vertices[vids[j]].border=1;
+			vcount[vids[j]] = 0;
+		}
 	}
 	free(vcount);
 	free(vids);
@@ -225,7 +225,7 @@ void update_mesh(int iteration, struct TTriangle triangles[], struct TVertex ver
 		loopj(0,3) p[j]=vertices[t->v[j]].p;
 		n = vCross(vSubtract(p[1],p[0]),vSubtract(p[2],p[0]));
 		vNormalize(&n);
-		t->n=n;
+		t->n[0]=(float)n.x; t->n[1]=(float)n.y; t->n[2]=(float)n.z;
 		loopj(0,3) {
 			TSymetricMatrix q;
 			symMat4(q, n.x,n.y,n.z,-vDot(n,p[0]));
@@ -268,21 +268,23 @@ void compact_mesh(struct TTriangle triangles[], struct TVertex vertices[], int* 
 		* nVert = dst;
 }
 
-void update_triangles(int i0, struct TVertex* v, bool *deleted, int* deleted_triangles, struct TTriangle triangles[], struct TRef refs[], struct TVertex vertices[], int * nrefs){
+void update_triangles(int i0, struct TVertex* v, bool *deleted, int* deleted_triangles, struct TTriangle triangles[], TRef refs[], struct TVertex vertices[], int * nrefs, uint8_t *dead){
 	vec3d p;
 	loopk(0,v->tcount) {
-		struct TRef r=refs[v->tstart+k];
-		struct TTriangle *t=&triangles[r.tid];
+		TRef r=refs[v->tstart+k];
+		int tid = REF_TID(r);
+		struct TTriangle *t=&triangles[tid];
 		if(t->deleted)continue;
 		if(deleted[k]) {
 			t->deleted=1;
+			if (dead) dead[tid] = 1;
 			*deleted_triangles = *deleted_triangles + 1;
 			continue;
 		}
 		{	/* Only the two edges touching the moved vertex change; the opposite edge's endpoints
 			   and quadrics are untouched, so its error is still valid (sp4cerat/#46).  One third
 			   fewer calculate_error calls in the hot path, bit-identical output. */
-			int s = r.tvertex, s2 = (s + 2) % 3;
+			int s = REF_TV(r), s2 = (s + 2) % 3;
 			t->v[s]=i0;
 			t->dirty=1;
 			t->err[s]=calculate_error(t->v[s],t->v[(s+1)%3],&p, vertices);
@@ -294,11 +296,12 @@ void update_triangles(int i0, struct TVertex* v, bool *deleted, int* deleted_tri
 	}
 }
 
-static bool flipped(vec3d p, int i1, const struct TVertex *v0, bool *deleted, struct TTriangle triangles[], struct TRef refs[], struct TVertex vertices[]) {
+static bool flipped(vec3d p, int i1, const struct TVertex *v0, bool *deleted, struct TTriangle triangles[], TRef refs[], struct TVertex vertices[]) {
 	loopk(0,v0->tcount) {
-		struct TTriangle *t=&triangles[refs[v0->tstart+k].tid];
+		TRef r = refs[v0->tstart+k];
+		struct TTriangle *t=&triangles[REF_TID(r)];
 		if(t->deleted)continue;
-		int s=refs[v0->tstart+k].tvertex;
+		int s=REF_TV(r);
 		int id1=t->v[(s+1)%3];
 		int id2=t->v[(s+2)%3];
 		if(id1==i1 || id2==i1) {// delete ?
@@ -313,7 +316,7 @@ static bool flipped(vec3d p, int i1, const struct TVertex *v0, bool *deleted, st
 		vec3d n = vCross(d1,d2);
 		vNormalize(&n);
 		deleted[k]=0;
-		if (vDot(n, t->n)<0.2) return true;
+		if (n.x * t->n[0] + n.y * t->n[1] + n.z * t->n[2] < 0.2) return true;
 	}
 	return false;
 }
@@ -324,10 +327,13 @@ static bool flipped(vec3d p, int i1, const struct TVertex *v0, bool *deleted, st
    collapse pinches it into a non-manifold edge.  Rings are small (~6), so this is a few dozen
    integer compares per candidate. */
 #define RING_MAX 64
-static int ring(int v, struct TTriangle triangles[], struct TRef refs[], struct TVertex vertices[], int *out) {
+static int ring(int v, struct TTriangle triangles[], TRef refs[], struct TVertex vertices[], int *out) {
 	int n = 0;
+	/* more fan entries than a manifold vertex with RING_MAX neighbours can have: refuse without
+	   walking them (a hub shared by 100k faces made every candidate an O(valence) scan) */
+	if (vertices[v].tcount > 4 * RING_MAX) return -1;
 	loopk(0,vertices[v].tcount) {
-		struct TTriangle *t = &triangles[refs[vertices[v].tstart+k].tid];
+		struct TTriangle *t = &triangles[REF_TID(refs[vertices[v].tstart+k])];
 		if (t->deleted) continue;
 		loopj(0,3) {
 			int a = t->v[j], seen = 0;
@@ -338,17 +344,53 @@ static int ring(int v, struct TTriangle triangles[], struct TRef refs[], struct 
 	}
 	return n;
 }
-static bool link_ok(int i0, int i1, struct TTriangle triangles[], struct TRef refs[], struct TVertex vertices[]) {
+static bool link_ok(int i0, int i1, struct TTriangle triangles[], TRef refs[], struct TVertex vertices[]) {
 	int r0[RING_MAX], r1[RING_MAX], n0 = ring(i0, triangles, refs, vertices, r0), n1 = ring(i1, triangles, refs, vertices, r1);
-	int common = 0, apex = 0;
+	int common = 0, c0 = -1, c1 = -1, apex = 0, nlive = 0;
 	if (n0 < 0 || n1 < 0) return false;   /* absurd valence: refuse rather than guess */
-	for (int a = 0; a < n0; a++) for (int b = 0; b < n1; b++) if (r0[a] == r1[b]) { common++; break; }
-	loopk(0,vertices[i0].tcount) {
-		struct TTriangle *t = &triangles[refs[vertices[i0].tstart+k].tid];
-		if (!t->deleted && (t->v[0]==i1 || t->v[1]==i1 || t->v[2]==i1)) apex++;
+	for (int a = 0; a < n0; a++) for (int b = 0; b < n1; b++) if (r0[a] == r1[b]) {
+		if (common == 0) c0 = r0[a]; else if (common == 1) c1 = r0[a];
+		common++; break;
 	}
+	loopk(0,vertices[i0].tcount) {
+		struct TTriangle *t = &triangles[REF_TID(refs[vertices[i0].tstart+k])];
+		if (t->deleted) continue;
+		nlive++;
+		if (t->v[0]==i1 || t->v[1]==i1 || t->v[2]==i1) apex++;
+	}
+	if (common != apex) return false;
 	if (apex == 2 && vertices[i0].border && vertices[i1].border) return false;   /* a chord: collapsing pinches the boundary loop */
-	return common == apex;
+	/* Dey's condition on link EDGES: faces (i0,x,y) and (i1,x,y) would become one face twice,
+	   with opposite winding.  Since common == apex, for apex == 2 the only possible shared link
+	   edge is (c0,c1): O(deg) instead of O(deg^2). */
+	if (apex == 2) {
+		bool h0 = false, h1 = false;
+		loopk(0,vertices[i0].tcount) {
+			struct TTriangle *t = &triangles[REF_TID(refs[vertices[i0].tstart+k])];
+			if (!t->deleted && (t->v[0]==c0 || t->v[1]==c0 || t->v[2]==c0) && (t->v[0]==c1 || t->v[1]==c1 || t->v[2]==c1)) { h0 = true; break; }
+		}
+		if (h0) loopk(0,vertices[i1].tcount) {
+			struct TTriangle *u = &triangles[REF_TID(refs[vertices[i1].tstart+k])];
+			if (!u->deleted && (u->v[0]==c0 || u->v[1]==c0 || u->v[2]==c0) && (u->v[0]==c1 || u->v[1]==c1 || u->v[2]==c1)) { h1 = true; break; }
+		}
+		if (h1) return false;   /* h1 is only searched when h0 holds */
+	} else if (apex > 2) {
+		loopk(0,vertices[i0].tcount) {
+			struct TTriangle *t = &triangles[REF_TID(refs[vertices[i0].tstart+k])];
+			if (t->deleted || t->v[0]==i1 || t->v[1]==i1 || t->v[2]==i1) continue;
+			int x = t->v[0] == i0 ? t->v[1] : t->v[0], y = t->v[2] == i0 ? t->v[1] : t->v[2];
+			loopj(0,vertices[i1].tcount) {
+				struct TTriangle *u = &triangles[REF_TID(refs[vertices[i1].tstart+j])];
+				if (!u->deleted && (u->v[0]==x || u->v[1]==x || u->v[2]==x) && (u->v[0]==y || u->v[1]==y || u->v[2]==y)) return false;
+			}
+		}
+	}
+	if (nlive == apex) {   /* i0 has no face of its own: refuse if i1 has none either, or the component vanishes */
+		int live1 = 0;
+		loopk(0,vertices[i1].tcount) live1 += !triangles[REF_TID(refs[vertices[i1].tstart+k])].deleted;
+		if (live1 == apex) return false;
+	}
+	return true;
 }
 /* ---- self-intersection guard -----------------------------------------------------------------
  * An edge collapse can drag a triangle through a non-adjacent sheet (thin gyri, touching folds);
@@ -368,25 +410,20 @@ static bool link_ok(int i0, int i1, struct TTriangle triangles[], struct TRef re
    scattered loads per entry and the guard cost 1.9 s instead of 1.1 s. */
 typedef struct { int t; float bx[6]; } XEntry;
 typedef struct { int t, next; float bx[6]; } XOEntry;   /* overflow chain: next is 1-based, 0 ends */
-typedef struct { double lo[3], cell; int g[3]; long ncell; int *start; XEntry *items; int *ohead; XOEntry *oitems; int no, ocap; int *stamp, epoch; uint8_t *dead; float *box; } XGrid;
+typedef struct { double lo[3], cell, inv_cell; int g[3]; long ncell; int *start; XEntry *items; int *ohead; XOEntry *oitems; int no, ocap; int *stamp, epoch; uint8_t *dead; float *box; } XGrid;
 
 static void xg_cells(XGrid *G, const float *bx, int c0[3], int c1[3]) {
 	for (int k = 0; k < 3; k++) {
-		int i0 = (int)((bx[k] - G->lo[k]) / G->cell), i1 = (int)((bx[3 + k] - G->lo[k]) / G->cell);
-		c0[k] = i0 < 0 ? 0 : (i0 >= G->g[k] ? G->g[k] - 1 : i0);
-		c1[k] = i1 < 0 ? 0 : (i1 >= G->g[k] ? G->g[k] - 1 : i1);
+		c0[k] = mesh_clamp_cell((bx[k] - G->lo[k]) * G->inv_cell, G->g[k]);
+		c1[k] = mesh_clamp_cell((bx[3 + k] - G->lo[k]) * G->inv_cell, G->g[k]);
 	}
 }
 
 static void xg_free(XGrid *G) { free(G->start); free(G->items); free(G->ohead); free(G->oitems); free(G->stamp); free(G->dead); free(G->box); memset(G, 0, sizeof *G); }
-/* Boxes are float, rounded OUTWARD: a to-nearest cast can move a bound across a cell boundary
-   and leave a face unregistered in the one cell it shares with a query. */
-static inline float xg_lo(double v) { return nextafterf((float)v, -FLT_MAX); }
-static inline float xg_hi(double v) { return nextafterf((float)v, FLT_MAX); }
 static void xg_setbox(XGrid *G, struct TTriangle *T, struct TVertex *V, int t) {
 	const double *a = &V[T[t].v[0]].p.x, *b = &V[T[t].v[1]].p.x, *c = &V[T[t].v[2]].p.x;
 	float *bx = G->box + 6 * t;
-	for (int d = 0; d < 3; d++) { bx[d] = xg_lo(fmin(a[d], fmin(b[d], c[d]))); bx[3 + d] = xg_hi(fmax(a[d], fmax(b[d], c[d]))); }
+	for (int d = 0; d < 3; d++) { bx[d] = mesh_lo_f(fmin(a[d], fmin(b[d], c[d]))); bx[3 + d] = mesh_hi_f(fmax(a[d], fmax(b[d], c[d]))); }
 }
 
 static int xg_build(XGrid *G, struct TTriangle *T, struct TVertex *V, int ntri) {
@@ -394,47 +431,58 @@ static int xg_build(XGrid *G, struct TTriangle *T, struct TVertex *V, int ntri) 
 	int nlive = 0;
 	memset(G, 0, sizeof *G);
 	if (ntri < 1) return 1;
+	G->box = (float *)malloc((size_t)ntri * 6 * sizeof(float));   /* per-triangle AABB, so the walk never touches vertices */
+	if (!G->box) return 1;
 	G->lo[0] = hi[0] = V[T[0].v[0]].p.x; G->lo[1] = hi[1] = V[T[0].v[0]].p.y; G->lo[2] = hi[2] = V[T[0].v[0]].p.z;
 	for (int t = 0; t < ntri; t++) {
-		vec3d e;
 		if (T[t].deleted) continue;
 		nlive++;
-		for (int k = 0; k < 3; k++) {
-			const double *p = &V[T[t].v[k]].p.x;
-			for (int d = 0; d < 3; d++) { if (!(fabs(p[d]) <= DBL_MAX)) return 1; if (p[d] < G->lo[d]) G->lo[d] = p[d]; if (p[d] > hi[d]) hi[d] = p[d]; }   /* NaN/Inf: run unguarded */
+		const double *a = &V[T[t].v[0]].p.x, *b = &V[T[t].v[1]].p.x, *c = &V[T[t].v[2]].p.x;
+		float *bx = G->box + 6 * t;
+		for (int d = 0; d < 3; d++) {
+			if (!(fabs(a[d]) <= DBL_MAX) || !(fabs(b[d]) <= DBL_MAX) || !(fabs(c[d]) <= DBL_MAX)) { xg_free(G); return 1; }
+			double mn = fmin(a[d], fmin(b[d], c[d])), mx = fmax(a[d], fmax(b[d], c[d]));
+			if (mn < G->lo[d]) G->lo[d] = mn;
+			if (mx > hi[d]) hi[d] = mx;
+			bx[d] = mesh_lo_f(mn);
+			bx[3 + d] = mesh_hi_f(mx);
 		}
-		e = vSubtract(V[T[t].v[1]].p, V[T[t].v[0]].p); elen += sqrt(vDot(e, e));
+		if ((nlive & 7) == 1) {
+			vec3d e = vSubtract(V[T[t].v[1]].p, V[T[t].v[0]].p);
+			elen += sqrt(vDot(e, e));
+		}
 	}
-	G->cell = nlive ? 2.0 * elen / nlive : 1.0;
+	int nsamp = (nlive + 7) >> 3;
+	G->cell = nsamp ? 3.0 * elen / nsamp : 1.0;
 	if (!(G->cell > 0.0)) G->cell = 1.0;
 	for (int k = 0; k < 3; k++) { double c = (hi[k] - G->lo[k]) / 256 + 1e-9; if (c > G->cell) G->cell = c; }
-	for (int k = 0; k < 3; k++) G->g[k] = (int)((hi[k] - G->lo[k]) / G->cell) + 1;
+	G->inv_cell = 1.0 / G->cell;
+	for (int k = 0; k < 3; k++) G->g[k] = (int)((hi[k] - G->lo[k]) * G->inv_cell) + 1;
 	G->ncell = (long)G->g[0] * G->g[1] * G->g[2];
 	G->start = (int *)calloc((size_t)G->ncell + 1, sizeof(int));
 	G->ohead = (int *)calloc((size_t)G->ncell, sizeof(int));
 	G->stamp = (int *)calloc((size_t)ntri, sizeof(int));
 	G->dead = (uint8_t *)calloc((size_t)ntri, 1);   /* memo of T[u].deleted, so a dead entry costs one byte load */
-	G->box = (float *)malloc((size_t)ntri * 6 * sizeof(float));   /* per-triangle AABB, so the walk never touches vertices */
 	G->ocap = 1 << 16;
 	G->oitems = (XOEntry *)malloc((size_t)G->ocap * sizeof(XOEntry));
-	if (!G->start || !G->ohead || !G->stamp || !G->dead || !G->box || !G->oitems) { xg_free(G); return 1; }
-	for (int t = 0; t < ntri; t++) if (!T[t].deleted) xg_setbox(G, T, V, t);
+	if (!G->start || !G->ohead || !G->stamp || !G->dead || !G->oitems) { xg_free(G); return 1; }
 	{	long long total = 0;
 		for (int t = 0; t < ntri; t++) {
 			int c0[3], c1[3];
-			if (T[t].deleted) continue;
+			if (T[t].deleted) { G->dead[t] = 1; continue; }
 			xg_cells(G, G->box + 6 * t, c0, c1);
 			total += (long long)(c1[0] - c0[0] + 1) * (c1[1] - c0[1] + 1) * (c1[2] - c0[2] + 1);
+			if (total > MESH_GRID_MAX(XEntry)) { xg_free(G); return 1; }   /* only a hostile mesh: faces spanning the whole grid */
 			for (int z = c0[2]; z <= c1[2]; z++) for (int y = c0[1]; y <= c1[1]; y++) for (int x = c0[0]; x <= c1[0]; x++)
 				G->start[1 + x + (long)G->g[0] * (y + (long)G->g[1] * z)]++;
 		}
-		if (total > INT_MAX) { xg_free(G); return 1; }   /* only a hostile mesh: faces spanning the whole grid */
 	}
+	if (mesh_grid_crowded(G->start, G->ncell, ntri)) { xg_free(G); return 1; }   /* every collapse walks its cells: run unguarded */
 	for (long c = 0; c < G->ncell; c++) G->start[c + 1] += G->start[c];
 	G->items = (XEntry *)malloc((size_t)G->start[G->ncell] * sizeof(XEntry));
 	if (!G->items) { xg_free(G); return 1; }
-	{	int *fill = (int *)calloc((size_t)G->ncell, sizeof(int));
-		if (!fill) { xg_free(G); return 1; }
+	/* reuse zeroed G->ohead as temporary per-cell fill cursor, avoiding an extra ncell-int allocation */
+	{	int *fill = G->ohead;
 		for (int t = 0; t < ntri; t++) {
 			int c0[3], c1[3];
 			const float *bx = G->box + 6 * t;
@@ -446,7 +494,7 @@ static int xg_build(XGrid *G, struct TTriangle *T, struct TVertex *V, int ntri) 
 				e->t = t; memcpy(e->bx, bx, sizeof e->bx);
 			}
 		}
-		free(fill);
+		memset(G->ohead, 0, (size_t)G->ncell * sizeof(int));
 	}
 	return 0;
 }
@@ -464,19 +512,44 @@ static int xg_refresh(XGrid *G, long c, int t, const float *bx) {
    into `cand`; then every new fan face is tested against that short list.  Walking per fan face
    instead cost 100M list visits for 2.8M real tests on the MNI mesh. */
 #define XG_MAXCAND 4096
-static bool xg_crosses(XGrid *G, struct TTriangle *T, struct TVertex *V, struct TRef *refs, int i0, int i1, vec3d p, int *cand, float *cbox) {
-	int ids[2] = { i0, i1 }, ncand = 0, c0[3], c1[3];
+static bool xg_crosses(XGrid *G, struct TTriangle *T, struct TVertex *V, TRef *refs, int i0, int i1, vec3d p, int *candv, float *cbox) {
+	int ids[2] = { i0, i1 }, ncand = 0, c0[3], c1[3], nf = 0;
+	int fv[2 * 4 * RING_MAX][3];   /* fv[a][0] is always i0 (position p), fv[a][1..2] are ring verts */
+	vec3d fq[2 * 4 * RING_MAX][3], fn[2 * 4 * RING_MAX];
+	float fbox[2 * 4 * RING_MAX][6];
 	double bl[3] = { p.x, p.y, p.z }, bh[3] = { p.x, p.y, p.z };
-	/* box of the moved fan: p plus every ring vertex of i0 and i1 */
+	/* build the moved fan (rotated so v[0]==i0), AABBs, plane normals, and combined AABB in one pass */
 	for (int s = 0; s < 2; s++) loopk(0,V[ids[s]].tcount) {
-		struct TTriangle *t = &T[refs[V[ids[s]].tstart+k].tid];
+		TRef r = refs[V[ids[s]].tstart+k];
+		struct TTriangle *t = &T[REF_TID(r)];
 		if (t->deleted) continue;
-		for (int j = 0; j < 3; j++) {
-			const double *q = &V[t->v[j]].p.x;
-			for (int d = 0; d < 3; d++) { if (q[d] < bl[d]) bl[d] = q[d]; if (q[d] > bh[d]) bh[d] = q[d]; }
+		int tv = REF_TV(r);
+		int v1 = t->v[(tv + 1) % 3], v2 = t->v[(tv + 2) % 3];
+		if (v1 == i0 || v1 == i1 || v2 == i0 || v2 == i1) continue;   /* the two faces being deleted */
+		fv[nf][0] = i0; fv[nf][1] = v1; fv[nf][2] = v2;
+		fq[nf][0] = p; fq[nf][1] = V[v1].p; fq[nf][2] = V[v2].p;
+		const double *a = &fq[nf][0].x, *b = &fq[nf][1].x, *c = &fq[nf][2].x;
+		for (int d = 0; d < 3; d++) {
+			double lo = fmin(a[d], fmin(b[d], c[d])), hi = fmax(a[d], fmax(b[d], c[d]));
+			if (lo < bl[d]) bl[d] = lo;
+			if (hi > bh[d]) bh[d] = hi;
+			fbox[nf][d] = mesh_lo_f(lo);
+			fbox[nf][3 + d] = mesh_hi_f(hi);
 		}
+		fn[nf] = vCross(vSubtract(fq[nf][1], p), vSubtract(fq[nf][2], p));
+		nf++;
 	}
-	{	float fb[6] = { xg_lo(bl[0]), xg_lo(bl[1]), xg_lo(bl[2]), xg_hi(bh[0]), xg_hi(bh[1]), xg_hi(bh[2]) };
+	/* the moved fan against itself: its faces share p and may cross away from it */
+	for (int a = 0; a < nf; a++) for (int b = a + 1; b < nf; b++) {
+		int a1 = fv[a][1], a2 = fv[a][2], b1 = fv[b][1], b2 = fv[b][2];
+		if (a1 == b1 || a1 == b2 || a2 == b1 || a2 == b2) continue;   /* share an edge */
+		const float *fa = fbox[a], *fb = fbox[b];
+		if ((fb[3] < fa[0]) | (fb[0] > fa[3]) | (fb[4] < fa[1]) | (fb[1] > fa[4]) | (fb[5] < fa[2]) | (fb[2] > fa[5])) continue;
+		if (mesh_shared_cross(&p.x, &fq[a][1].x, &fq[a][2].x, &fq[b][1].x, &fq[b][2].x, &fn[a].x)) return true;
+	}
+	float fbl[3] = { mesh_lo_f(bl[0]), mesh_lo_f(bl[1]), mesh_lo_f(bl[2]) };
+	float fbh[3] = { mesh_hi_f(bh[0]), mesh_hi_f(bh[1]), mesh_hi_f(bh[2]) };
+	{	float fb[6] = { fbl[0], fbl[1], fbl[2], fbh[0], fbh[1], fbh[2] };
 		xg_cells(G, fb, c0, c1);
 	}
 	G->epoch++;
@@ -490,46 +563,40 @@ static bool xg_crosses(XGrid *G, struct TTriangle *T, struct TVertex *V, struct 
 			if (i < G->start[c + 1]) { ebx = G->items[i].bx; u = G->items[i++].t; }
 			else if (it) { ebx = G->oitems[it - 1].bx; u = G->oitems[it - 1].t; it = G->oitems[it - 1].next; }
 			else break;
-			/* the entry's box is current in every cell the triangle covers NOW (xg_moved refreshes
-			   those); a stale one elsewhere can only reject, and the fresh entry is then found */
-			if (ebx[3] < bl[0] || ebx[0] > bh[0] || ebx[4] < bl[1] || ebx[1] > bh[1] || ebx[5] < bl[2] || ebx[2] > bh[2]) continue;
+			if ((ebx[3] < fbl[0]) | (ebx[0] > fbh[0]) | (ebx[4] < fbl[1]) | (ebx[1] > fbh[1]) | (ebx[5] < fbl[2]) | (ebx[2] > fbh[2])) continue;
 			if (G->dead[u] || G->stamp[u] == G->epoch) continue;
 			G->stamp[u] = G->epoch;
-			bx = G->box + 6 * u;   /* the true box, for the per-face prefilter below */
-			if (bx[3] < bl[0] || bx[0] > bh[0] || bx[4] < bl[1] || bx[1] > bh[1] || bx[5] < bl[2] || bx[2] > bh[2]) continue;
+			bx = G->box + 6 * u;
+			if ((bx[3] < fbl[0]) | (bx[0] > fbh[0]) | (bx[4] < fbl[1]) | (bx[1] > fbh[1]) | (bx[5] < fbl[2]) | (bx[2] > fbh[2])) continue;
 			tu = &T[u];
-			if (tu->deleted) { G->dead[u] = 1; continue; }
 			if (tu->v[0]==i0 || tu->v[1]==i0 || tu->v[2]==i0 || tu->v[0]==i1 || tu->v[1]==i1 || tu->v[2]==i1) continue;   /* the fan itself */
 			if (ncand == XG_MAXCAND) return true;   /* absurdly dense: refuse the collapse rather than miss one */
 			memcpy(cbox + 6 * ncand, bx, 6 * sizeof(float));
-			cand[ncand++] = u;
+			candv[3 * ncand] = tu->v[0]; candv[3 * ncand + 1] = tu->v[1]; candv[3 * ncand + 2] = tu->v[2];
+			ncand++;
 		}
 	}
 	if (!ncand) return false;
-	/* Every new fan face against the short candidate list.  The face box is rounded OUTWARD to
-	   float so the branch-free compare can only admit more pairs than the exact one, never fewer;
-	   this loop is ~100M box tests on MNI and was the guard's largest single cost. */
-	for (int s = 0; s < 2; s++) loopk(0,V[ids[s]].tcount) {
-		struct TTriangle *t = &T[refs[V[ids[s]].tstart+k].tid];
-		int v[3];
-		vec3d q[3];
-		float fl[3], fh[3];
-		if (t->deleted) continue;
-		for (int j = 0; j < 3; j++) { v[j] = t->v[j] == i1 ? i0 : t->v[j]; q[j] = (v[j] == i0) ? p : V[v[j]].p; }
-		if (v[0] == v[1] || v[1] == v[2] || v[0] == v[2]) continue;   /* the two faces being deleted */
-		for (int d = 0; d < 3; d++) {
-			const double *a = &q[0].x, *b = &q[1].x, *c = &q[2].x;
-			fl[d] = xg_lo(fmin(a[d], fmin(b[d], c[d]))); fh[d] = xg_hi(fmax(a[d], fmax(b[d], c[d])));
-		}
+	for (int a = 0; a < nf; a++) {
+		const float *fl = fbox[a], *fh = fbox[a] + 3;
+		const vec3d n1 = fn[a];
+		const int *va = fv[a];
+		const int r1 = va[1], r2 = va[2];
+		const double *pa[3] = { &fq[a][0].x, &fq[a][1].x, &fq[a][2].x };
 		for (int n = 0; n < ncand; n++) {
 			const float *cb = cbox + 6 * n;
-			struct TTriangle *tu;
-			int adj = 0;
 			if ((cb[3] < fl[0]) | (cb[0] > fh[0]) | (cb[4] < fl[1]) | (cb[1] > fh[1]) | (cb[5] < fl[2]) | (cb[2] > fh[2])) continue;
-			tu = &T[cand[n]];
-			for (int a = 0; a < 3 && !adj; a++) for (int b = 0; b < 3; b++) if (tu->v[a] == v[b]) { adj = 1; break; }
-			if (adj) continue;
-			if (mesh_tri_tri(&q[0].x, &q[1].x, &q[2].x, &V[tu->v[0]].p.x, &V[tu->v[1]].p.x, &V[tu->v[2]].p.x)) return true;
+			const int *vb = candv + 3 * n;
+			int ns = 0, sa = 0, sb = 0;
+			for (int q1 = 0; q1 < 3; q1++) {
+				if (vb[q1] == r1) { ns++; sa = 1; sb = q1; }
+				else if (vb[q1] == r2) { ns++; sa = 2; sb = q1; }
+			}
+			if (ns > 1) continue;
+			const vec3d u0 = V[vb[0]].p, u1 = V[vb[1]].p, u2 = V[vb[2]].p;
+			if (ns == 0) {
+				if (mesh_tri_tri(pa[0], pa[1], pa[2], &u0.x, &u1.x, &u2.x)) return true;
+			} else if (mesh_shared_cross(pa[sa], pa[(sa + 1) % 3], pa[(sa + 2) % 3], &V[vb[(sb + 1) % 3]].p.x, &V[vb[(sb + 2) % 3]].p.x, &n1.x)) return true;
 		}
 	}
 	return false;
@@ -537,9 +604,9 @@ static bool xg_crosses(XGrid *G, struct TTriangle *T, struct TVertex *V, struct 
 
 /* After a collapse the fan around i0 moved: register its faces in any cell they now cover and
    were not in before. */
-static int xg_moved(XGrid *G, struct TTriangle *T, struct TVertex *V, struct TRef *refs, int i0) {
+static int xg_moved(XGrid *G, struct TTriangle *T, struct TVertex *V, TRef *refs, int i0) {
 	loopk(0,V[i0].tcount) {
-		int tid = refs[V[i0].tstart+k].tid, c0[3], c1[3];
+		int tid = REF_TID(refs[V[i0].tstart+k]), c0[3], c1[3];
 		struct TTriangle *t = &T[tid];
 		if (t->deleted) continue;
 		const float *bx = G->box + 6 * tid;
@@ -561,10 +628,8 @@ static int xg_moved(XGrid *G, struct TTriangle *T, struct TVertex *V, struct TRe
 }
 
 void laplacian_smooth(vec3d *restrict verts, vec3i *restrict tris, int nvert, int ntri) {
-	vec3d* sum = (vec3d*) malloc(nvert * sizeof(vec3d));
-	memset(sum, 0, nvert * sizeof(vec3d));
-	int* num = (int*) malloc(nvert * sizeof(int));
-	memset(num, 0, nvert * sizeof(int));
+	vec3d* sum = (vec3d*) mesh_calloc(nvert, sizeof(vec3d));
+	int* num = (int*) mesh_calloc(nvert, sizeof(int));
 	loopi(0, ntri) {
 		//each point of a triangle has two neighbors:
 		int p0 = tris[i].x;
@@ -613,19 +678,36 @@ static int smooth_revert(vec3d *p, const vec3d *prev, vec3i *tris, int nvert, in
 	return 0;
 }
 
-/* Border vertices (an edge with one face), as a byte per vertex; NULL on OOM. */
-static uint8_t *mesh_border(vec3d *verts, vec3i *tris, int nvert, int ntri) {
-	struct TVertex* vertices = (struct TVertex*) malloc(nvert * sizeof(struct TVertex));
-	struct TTriangle* triangles = (struct TTriangle*) calloc(ntri, sizeof(struct TTriangle));
-	struct TRef* refs = (struct TRef*) malloc(ntri * 3 * sizeof(struct TRef));
-	uint8_t *border = (uint8_t *)malloc((size_t)nvert);
-	int nref = 0, ntriOK = ntri, vertex_count = nvert;
-	if (!vertices || !triangles || !refs || !border) { free(vertices); free(triangles); free(refs); free(border); return NULL; }
-	loopi(0, nvert) vertices[i].p = verts[i];
-	loopi(0, ntri) { triangles[i].v[0] = tris[i].x; triangles[i].v[1] = tris[i].y; triangles[i].v[2] = tris[i].z; }
-	update_mesh(0, triangles, vertices, refs, &nref, &ntriOK, &vertex_count);
-	loopi(0, nvert) border[i] = (uint8_t)vertices[i].border;
-	free(vertices); free(triangles); free(refs);
+/* Border vertices (an edge with one face), as a byte per vertex.
+   Lightweight CSR scan without allocating quadrics/normals/errors (~12x less RAM than update_mesh). */
+static uint8_t *mesh_border(vec3i *tris, int nvert, int ntri) {
+	uint8_t *border = (uint8_t *)mesh_calloc(nvert, 1);
+	int *tstart = (int *)mesh_calloc(nvert + 1, sizeof(int));
+	int *vtris = (int *)mesh_malloc((size_t)ntri * 3, sizeof(int));
+	int *vids = (int *)mesh_malloc(nvert, sizeof(int));
+	int *vcount = (int *)mesh_calloc(nvert, sizeof(int));
+	loopi(0, ntri) { tstart[tris[i].x + 1]++; tstart[tris[i].y + 1]++; tstart[tris[i].z + 1]++; }
+	loopi(0, nvert) tstart[i + 1] += tstart[i];
+	loopi(0, ntri) {
+		int a = tris[i].x, b = tris[i].y, c = tris[i].z;
+		vtris[tstart[a] + vcount[a]++] = i;
+		vtris[tstart[b] + vcount[b]++] = i;
+		vtris[tstart[c] + vcount[c]++] = i;
+	}
+	memset(vcount, 0, (size_t)nvert * sizeof(int));
+	loopi(0, nvert) {
+		int nv = 0;
+		for (int j = tstart[i]; j < tstart[i + 1]; j++) {
+			vec3i t = tris[vtris[j]];
+			int ids[3] = { t.x, t.y, t.z };
+			loopk(0, 3) if (vcount[ids[k]]++ == 0) vids[nv++] = ids[k];
+		}
+		loopj(0, nv) {
+			if (vcount[vids[j]] == 1) border[vids[j]] = 1;
+			vcount[vids[j]] = 0;
+		}
+	}
+	free(vcount); free(vids); free(vtris); free(tstart);
 	return border;
 }
 
@@ -634,15 +716,14 @@ void laplacian_smoothHC(vec3d *verts, vec3i *tris, int nvert, int ntri, double a
 	//  trimesh.smoothing.filter_humphrey(mesh, alpha=0.1, beta=0.5, iterations=10) https://trimsh.org/trimesh.smoothing.html
 	double alpha1 = 1.0 - alpha;
 	double beta1 = 1.0 - beta;
-	vec3d* p = (vec3d*) malloc(nvert * sizeof(vec3d));
-	vec3d* q = (vec3d*) malloc(nvert * sizeof(vec3d));
-	vec3d* b = (vec3d*) malloc(nvert * sizeof(vec3d));
-	vec3d* prev = guard ? (vec3d*) malloc(nvert * sizeof(vec3d)) : NULL;
+	vec3d* p = (vec3d*) mesh_malloc(nvert, sizeof(vec3d));
+	vec3d* q = (vec3d*) mesh_malloc(nvert, sizeof(vec3d));
+	vec3d* b = (vec3d*) mesh_malloc(nvert, sizeof(vec3d));
+	vec3d* prev = guard ? (vec3d*) mesh_malloc(nvert, sizeof(vec3d)) : NULL;
 	/* Locked border vertices are pinned INSIDE every iteration, so their neighbours smooth against
 	   the position that ships and the guard checks the geometry that ships.  (Snapping them back
 	   only at the end let a fold along a clipped boundary through the guard.) */
-	uint8_t *border = lockEdges ? mesh_border(verts, tris, nvert, ntri) : NULL;
-	if (!p || !q || !b || (lockEdges && !border)) { free(p); free(q); free(b); free(prev); free(border); return; }
+	uint8_t *border = lockEdges ? mesh_border(tris, nvert, ntri) : NULL;
 	memcpy(p, verts, nvert * sizeof(vec3d)); //dst,src,n
 	loopj(0,iter) {
 		memcpy(q, p, nvert * sizeof(vec3d)); //dst,src,n
@@ -667,13 +748,13 @@ void laplacian_smoothHC(vec3d *verts, vec3i *tris, int nvert, int ntri, double a
 void quadric_simplify_mesh(vec3d **vs, vec3i **ts, int* nvert, int *ntri, int target_count, double aggressiveness, bool verbose, bool finishLossless) {
 	// init: load vertices
 	vec3d *verts = *vs;
-	struct TVertex* vertices = (struct TVertex*) malloc(*nvert * sizeof(struct TVertex));
+	struct TVertex* vertices = (struct TVertex*) mesh_malloc(*nvert, sizeof(struct TVertex));
 	loopi(0,*nvert)
 		vertices[i].p = verts[i];
 	free(*vs);
 	//init: load triangle faces
 	vec3i *tris = *ts;
-	struct TTriangle* triangles = (struct TTriangle*) calloc(*ntri, sizeof(struct TTriangle));
+	struct TTriangle* triangles = (struct TTriangle*) mesh_calloc(*ntri, sizeof(struct TTriangle));
 	loopi(0,*ntri) {
 		triangles[i].v[0] = tris[i].x;
 		triangles[i].v[1] = tris[i].y;
@@ -682,17 +763,16 @@ void quadric_simplify_mesh(vec3d **vs, vec3i **ts, int* nvert, int *ntri, int ta
 	free(*ts);
 	int nref = 0;
 	int refcap = *ntri * 6;   /* each collapse appends the merged fan; update_mesh compacts every 5th lossy iteration, every lossless one */
-	struct TRef* refs = (struct TRef*) malloc(refcap * sizeof(struct TRef));
-	//init other structures
-	bool* deleted0 = (bool*) malloc(*ntri * 3 * sizeof(bool)); //overprovision so we never need to realloc
-	bool* deleted1 = (bool*) malloc(*ntri * 3 * sizeof(bool)); //overprovision so we never need to realloc
+	TRef* refs = (TRef*) mesh_malloc(refcap, sizeof(TRef));
+	bool deleted0[4 * RING_MAX], deleted1[4 * RING_MAX];   /* link_ok caps tcount at 4*RING_MAX before flipped() runs */
 	XGrid xgrid; memset(&xgrid, 0, sizeof xgrid);
-	int *xcand = (int *)malloc(XG_MAXCAND * sizeof(int));
+	int *xcand = (int *)malloc(XG_MAXCAND * 3 * sizeof(int));
 	float *xcbox = (float *)malloc(XG_MAXCAND * 6 * sizeof(float));
 	/* The self-intersection guard is a broad-phase walk per collapse, for a handful of rejected
 	   collapses (MNI at r=0.2: 11 self-intersecting triangles without it, 0 with it).  It rides the
 	   "best" quality level (finishLossless), which is the default; -q 1 drops it for speed. */
 	bool guardCrossings = finishLossless && xcand && xcbox;   /* no scratch: run unguarded */
+	bool guardWarned = false;
 	// main iteration loop
 	int deleted_triangles=0;
 	int vertex_count = *nvert;
@@ -735,7 +815,10 @@ void quadric_simplify_mesh(vec3d **vs, vec3i **ts, int* nvert, int *ntri, int ta
 			}
 			if (guardCrossings && updated) {
 				xg_free(&xgrid);
-				xg_build(&xgrid, triangles, vertices, ntriOK);   /* frees itself on failure: run unguarded */
+				if (xg_build(&xgrid, triangles, vertices, ntriOK) && ntriOK > 0 && !guardWarned) {   /* frees itself on failure: unguarded until the next rebuild */
+					fprintf(stderr, "simplify: the intersection guard cannot run (no memory, a non-finite coordinate, or faces piled into one cell); continuing unguarded\n");
+					guardWarned = true;
+				}
 			}
 		}
 		iterationStartCount = triangle_count-deleted_triangles;
@@ -777,12 +860,12 @@ void quadric_simplify_mesh(vec3d **vs, vec3i **ts, int* nvert, int *ntri, int ta
 				v0->p=p;
 				symMatAdd(v0->q, v1->q, v0->q); //v0.q=v1.q+v0.q;
 				int tstart=nref;
-				update_triangles(i0,v0,deleted0,&deleted_triangles, triangles, refs, vertices, &nref);
-				update_triangles(i0,v1,deleted1,&deleted_triangles, triangles, refs, vertices, &nref);
+				update_triangles(i0,v0,deleted0,&deleted_triangles, triangles, refs, vertices, &nref, xgrid.dead);
+				update_triangles(i0,v1,deleted1,&deleted_triangles, triangles, refs, vertices, &nref, xgrid.dead);
 				int tcount=nref-tstart;
 				if(tcount<=v0->tcount) {
 					// save ram
-						if(tcount)memcpy(&refs[v0->tstart],&refs[tstart],tcount*sizeof(struct TRef));
+						if(tcount)memcpy(&refs[v0->tstart],&refs[tstart],tcount*sizeof(TRef));
 				}
 				else
 					// append
@@ -797,19 +880,17 @@ void quadric_simplify_mesh(vec3d **vs, vec3i **ts, int* nvert, int *ntri, int ta
 		} //for each triangle
 	} //for each iteration
 	free(refs);
-	free(deleted0);
-	free(deleted1);
 	triangle_count = ntriOK;
 	// clean up mesh
 	xg_free(&xgrid); free(xcand); free(xcbox);
 	compact_mesh(triangles, vertices, &triangle_count, &vertex_count);
 	*ntri = triangle_count;
-	*ts= (vec3i *) malloc(*ntri * sizeof(vec3i));
+	*ts= (vec3i *) mesh_malloc(*ntri, sizeof(vec3i));
 	tris = *ts;
 	loopi(0,*ntri)
 		tris[i] = (vec3i){ .x = triangles[i].v[0], .y = triangles[i].v[1], .z = triangles[i].v[2]};
 	*nvert = vertex_count;
-	*vs = (vec3d *) malloc(*nvert * sizeof(vec3d));
+	*vs = (vec3d *) mesh_malloc(*nvert, sizeof(vec3d));
 	verts = *vs;
 	loopi(0,*nvert)
 		verts[i] = (vec3d){ .x = vertices[i].p.x, .y = vertices[i].p.y, .z = vertices[i].p.z};

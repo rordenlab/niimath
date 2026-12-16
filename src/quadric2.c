@@ -301,11 +301,9 @@ static bool grid_crosses(const Grid *G, const Mesh *m, int a, int b, vec3d p, co
 			if (uv[0]==a||uv[1]==a||uv[2]==a||uv[0]==b||uv[1]==b||uv[2]==b) continue;   /* the fan itself */
 			for (int k = 0; k < nff; k++) {
 				const FanFace *F = &ff[k];
-				int adj = 0;
 				if (ub[3] < F->bx[0] || ub[0] > F->bx[3] || ub[4] < F->bx[1] || ub[1] > F->bx[4] || ub[5] < F->bx[2] || ub[2] > F->bx[5]) continue;
-				for (int j = 0; j < 3 && !adj; j++) for (int l = 0; l < 3; l++) if (uv[l] == F->v[j]) { adj = 1; break; }
-				if (adj) continue;
-				if (mesh_tri_tri(&F->q[0].x, &F->q[1].x, &F->q[2].x, &m->v[uv[0]].p.x, &m->v[uv[1]].p.x, &m->v[uv[2]].p.x)) return true;
+				const double *pa[3] = { &F->q[0].x, &F->q[1].x, &F->q[2].x }, *pb[3] = { &m->v[uv[0]].p.x, &m->v[uv[1]].p.x, &m->v[uv[2]].p.x };
+				if (mesh_tri_pair(F->v, pa, uv, pb)) return true;
 			}
 		}
 	}
