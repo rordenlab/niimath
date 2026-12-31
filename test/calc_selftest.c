@@ -260,10 +260,12 @@ static void test_primitives(void) {
 	opts.propagate_nan = 0;
 	opts.illegal_value = 99.0;
 	opts.debug = 1;
+	opts.rand_seed = 999ULL;
 	calc_eval_opts_init(&opts);
 	check_cond(opts.propagate_nan == 1, "opts_init propagate_nan", "expected 1");
 	check_cond(calc_expr_isnan(opts.illegal_value), "opts_init illegal_value", "expected NaN");
 	check_cond(opts.debug == 0, "opts_init debug", "expected 0");
+	check_cond(opts.rand_seed == 1ULL, "opts_init rand_seed", "expected 1");
 
 	double nanv = calc_expr_nan();
 	double pinf = make_inf(1.0);
@@ -1258,6 +1260,774 @@ static void test_vector_ifelse_width_invariance(void) {
 	                     in_n, 2, 4, &opts_ill, w_if_noside, "vec if-else all-NaN no side-effect");
 }
 
+/* ------------------------------------------------------------------------- */
+/* 14. Tier 1 niimath scalar verbs: trunc, sqr, recip, rem, thr, uthr,       */
+/*     bin, binv, mas, nan, nanm                                             */
+/* ------------------------------------------------------------------------- */
+static void test_tier1_scalar_verbs(void) {
+	double nanv = calc_expr_nan();
+	double pinf = make_inf(1.0);
+	double ninf = make_inf(-1.0);
+	double a[6] = {0.0, -0.0, pinf, ninf, nanv, 4.0};
+
+	calc_eval_opts_t opts_nan, opts_zero, opts_custom;
+	calc_eval_opts_init(&opts_nan);
+	calc_eval_opts_init(&opts_zero);
+	opts_zero.illegal_value = 0.0;
+	calc_eval_opts_init(&opts_custom);
+	opts_custom.illegal_value = -42.5;
+
+	/* trunc(x) */
+	expect_expr_val("trunc(2.9)", a, 6, &opts_custom, 2.0, 0.0, "trunc(2.9)");
+	expect_expr_val("trunc(2.1)", a, 6, &opts_custom, 2.0, 0.0, "trunc(2.1)");
+	expect_expr_val("trunc(-2.9)", a, 6, &opts_custom, -2.0, 0.0, "trunc(-2.9)");
+	expect_expr_val("trunc(-2.1)", a, 6, &opts_custom, -2.0, 0.0, "trunc(-2.1)");
+	expect_expr_val("trunc(0)", a, 6, &opts_custom, 0.0, 0.0, "trunc(0)");
+	expect_expr_val("trunc(-0.5)", a, 6, &opts_custom, 0.0, 0.0, "trunc(-0.5)");
+	expect_expr_val("trunc(A[2])", a, 6, &opts_custom, pinf, 0.0, "trunc(+inf)");
+	expect_expr_val("trunc(A[3])", a, 6, &opts_custom, ninf, 0.0, "trunc(-inf)");
+	expect_expr_val("trunc(NaN)", a, 6, &opts_custom, nanv, 0.0, "trunc(NaN)");
+
+	/* sqr(x) */
+	expect_expr_val("sqr(0)", a, 6, &opts_custom, 0.0, 0.0, "sqr(0)");
+	expect_expr_val("sqr(3.5)", a, 6, &opts_custom, 12.25, 1e-14, "sqr(3.5)");
+	expect_expr_val("sqr(-3.5)", a, 6, &opts_custom, 12.25, 1e-14, "sqr(-3.5)");
+	expect_expr_val("sqr(A[3])", a, 6, &opts_custom, pinf, 0.0, "sqr(-inf)");
+	expect_expr_val("sqr(NaN)", a, 6, &opts_custom, nanv, 0.0, "sqr(NaN)");
+
+	/* recip(x): recip(0) == 0.0 (exact niimath -recip), distinct from 1/0 == illegal */
+	expect_expr_val("recip(0)", a, 6, &opts_nan, 0.0, 0.0, "recip(0) -nan == 0");
+	expect_expr_val("recip(0)", a, 6, &opts_custom, 0.0, 0.0, "recip(0) custom == 0");
+	expect_expr_val("1 / 0", a, 6, &opts_nan, nanv, 0.0, "1/0 contrast -nan == NaN");
+	expect_expr_val("1 / 0", a, 6, &opts_custom, -42.5, 0.0, "1/0 contrast custom");
+	expect_expr_val("recip(A[1])", a, 6, &opts_custom, 0.0, 0.0, "recip(-0.0) == 0.0");
+	expect_expr_val("recip(4)", a, 6, &opts_custom, 0.25, 1e-14, "recip(4)");
+	expect_expr_val("recip(-2)", a, 6, &opts_custom, -0.5, 1e-14, "recip(-2)");
+	expect_expr_val("recip(A[2])", a, 6, &opts_custom, 0.0, 0.0, "recip(+inf)");
+	expect_expr_val("recip(A[3])", a, 6, &opts_custom, 0.0, 0.0, "recip(-inf)");
+	expect_expr_val("recip(NaN)", a, 6, &opts_custom, nanv, 0.0, "recip(NaN)");
+
+	/* rem(x, y): truncated remainder vs fractional mod(x, y) */
+	expect_expr_val("rem(7.9, 3.8)", a, 6, &opts_custom, 1.0, 1e-14, "rem(7.9, 3.8) == 1");
+	expect_expr_val("mod(7.9, 3.8)", a, 6, &opts_custom, 0.3, 1e-13, "mod(7.9, 3.8) contrast == 0.3");
+	expect_expr_val("rem(-7.9, 3.8)", a, 6, &opts_custom, -1.0, 1e-14, "rem(-7.9, 3.8) == -1");
+	expect_expr_val("rem(7.9, -3.8)", a, 6, &opts_custom, 1.0, 1e-14, "rem(7.9, -3.8) == 1");
+	expect_expr_val("rem(-7.9, -3.8)", a, 6, &opts_custom, -1.0, 1e-14, "rem(-7.9, -3.8) == -1");
+	expect_expr_val("rem(6.9, 3.2)", a, 6, &opts_custom, 0.0, 0.0, "rem(6.9, 3.2) == 0");
+	expect_expr_val("rem(0.9, 3.2)", a, 6, &opts_custom, 0.0, 0.0, "rem(0.9, 3.2) == 0");
+	/* trunc(y) == 0 -> opts.illegal_value under -nan, -zero, -illegal_value */
+	expect_expr_val("rem(5.0, 0.5)", a, 6, &opts_nan, nanv, 0.0, "rem(5, 0.5) -nan");
+	expect_expr_val("rem(5.0, 0.5)", a, 6, &opts_zero, 0.0, 0.0, "rem(5, 0.5) -zero");
+	expect_expr_val("rem(5.0, 0.5)", a, 6, &opts_custom, -42.5, 0.0, "rem(5, 0.5) custom");
+	expect_expr_val("rem(5.0, -0.5)", a, 6, &opts_custom, -42.5, 0.0, "rem(5, -0.5) custom");
+	expect_expr_val("rem(5.0, 0.0)", a, 6, &opts_custom, -42.5, 0.0, "rem(5, 0) custom");
+	expect_expr_val("rem(NaN, 3.0)", a, 6, &opts_custom, nanv, 0.0, "rem(NaN, 3)");
+	expect_expr_val("rem(5.0, NaN)", a, 6, &opts_custom, nanv, 0.0, "rem(5, NaN)");
+
+	/* thr(x, t) */
+	expect_expr_val("thr(5, 5)", a, 6, &opts_custom, 5.0, 0.0, "thr boundary equal");
+	expect_expr_val("thr(4.99, 5)", a, 6, &opts_custom, 0.0, 0.0, "thr below");
+	expect_expr_val("thr(6, 5)", a, 6, &opts_custom, 6.0, 0.0, "thr above");
+	expect_expr_val("thr(-2, -1)", a, 6, &opts_custom, 0.0, 0.0, "thr neg below");
+	expect_expr_val("thr(-1, -2)", a, 6, &opts_custom, -1.0, 0.0, "thr neg above");
+	expect_expr_val("thr(NaN, 5)", a, 6, &opts_custom, nanv, 0.0, "thr(NaN, 5)");
+	expect_expr_val("thr(5, NaN)", a, 6, &opts_custom, nanv, 0.0, "thr(5, NaN)");
+
+	/* uthr(x, t) */
+	expect_expr_val("uthr(5, 5)", a, 6, &opts_custom, 5.0, 0.0, "uthr boundary equal");
+	expect_expr_val("uthr(5.01, 5)", a, 6, &opts_custom, 0.0, 0.0, "uthr above");
+	expect_expr_val("uthr(4, 5)", a, 6, &opts_custom, 4.0, 0.0, "uthr below");
+	expect_expr_val("uthr(-1, -2)", a, 6, &opts_custom, 0.0, 0.0, "uthr neg above");
+	expect_expr_val("uthr(-3, -2)", a, 6, &opts_custom, -3.0, 0.0, "uthr neg below");
+	expect_expr_val("uthr(NaN, 5)", a, 6, &opts_custom, nanv, 0.0, "uthr(NaN, 5)");
+	expect_expr_val("uthr(5, NaN)", a, 6, &opts_custom, nanv, 0.0, "uthr(5, NaN)");
+
+	/* bin(x) and binv(x) */
+	expect_expr_val("bin(0)", a, 6, &opts_custom, 0.0, 0.0, "bin(0)");
+	expect_expr_val("bin(A[1])", a, 6, &opts_custom, 0.0, 0.0, "bin(-0.0)");
+	expect_expr_val("bin(-3.5)", a, 6, &opts_custom, 0.0, 0.0, "bin(-3.5)");
+	expect_expr_val("bin(0.001)", a, 6, &opts_custom, 1.0, 0.0, "bin(0.001)");
+	expect_expr_val("bin(42)", a, 6, &opts_custom, 1.0, 0.0, "bin(42)");
+	expect_expr_val("bin(A[2])", a, 6, &opts_custom, 1.0, 0.0, "bin(+inf)");
+	expect_expr_val("bin(A[3])", a, 6, &opts_custom, 0.0, 0.0, "bin(-inf)");
+	expect_expr_val("bin(NaN)", a, 6, &opts_custom, nanv, 0.0, "bin(NaN)");
+
+	expect_expr_val("binv(0)", a, 6, &opts_custom, 1.0, 0.0, "binv(0)");
+	expect_expr_val("binv(A[1])", a, 6, &opts_custom, 1.0, 0.0, "binv(-0.0)");
+	expect_expr_val("binv(-3.5)", a, 6, &opts_custom, 1.0, 0.0, "binv(-3.5)");
+	expect_expr_val("binv(0.001)", a, 6, &opts_custom, 0.0, 0.0, "binv(0.001)");
+	expect_expr_val("binv(42)", a, 6, &opts_custom, 0.0, 0.0, "binv(42)");
+	expect_expr_val("binv(A[2])", a, 6, &opts_custom, 0.0, 0.0, "binv(+inf)");
+	expect_expr_val("binv(A[3])", a, 6, &opts_custom, 1.0, 0.0, "binv(-inf)");
+	expect_expr_val("binv(NaN)", a, 6, &opts_custom, nanv, 0.0, "binv(NaN)");
+
+	/* mas(x, m) */
+	expect_expr_val("mas(7.5, 1)", a, 6, &opts_custom, 7.5, 0.0, "mas(7.5, 1)");
+	expect_expr_val("mas(-3.0, 0.001)", a, 6, &opts_custom, -3.0, 0.0, "mas(-3, 0.001)");
+	expect_expr_val("mas(7.5, 0)", a, 6, &opts_custom, 0.0, 0.0, "mas(7.5, 0)");
+	expect_expr_val("mas(7.5, -2)", a, 6, &opts_custom, 0.0, 0.0, "mas(7.5, -2)");
+	expect_expr_val("mas(NaN, 1)", a, 6, &opts_custom, nanv, 0.0, "mas(NaN, 1)");
+	expect_expr_val("mas(7.5, NaN)", a, 6, &opts_custom, nanv, 0.0, "mas(7.5, NaN)");
+	expect_expr_val("mas(NaN, 0)", a, 6, &opts_custom, nanv, 0.0, "mas(NaN, 0)");
+
+	/* nan(x): scrubs NaN to 0, preserves finite & +/-Inf */
+	expect_expr_val("nan(NaN)", a, 6, &opts_nan, 0.0, 0.0, "nan(NaN) -nan");
+	expect_expr_val("nan(NaN)", a, 6, &opts_custom, 0.0, 0.0, "nan(NaN) custom");
+	expect_expr_val("nan(0)", a, 6, &opts_custom, 0.0, 0.0, "nan(0)");
+	expect_expr_val("nan(3.5)", a, 6, &opts_custom, 3.5, 0.0, "nan(3.5)");
+	expect_expr_val("nan(-7.25)", a, 6, &opts_custom, -7.25, 0.0, "nan(-7.25)");
+	expect_expr_val("nan(A[2])", a, 6, &opts_custom, pinf, 0.0, "nan(+inf) preserved");
+	expect_expr_val("nan(A[3])", a, 6, &opts_custom, ninf, 0.0, "nan(-inf) preserved");
+
+	/* nanm(x): 1 on NaN, 0 on finite & +/-Inf */
+	expect_expr_val("nanm(NaN)", a, 6, &opts_nan, 1.0, 0.0, "nanm(NaN) -nan");
+	expect_expr_val("nanm(NaN)", a, 6, &opts_custom, 1.0, 0.0, "nanm(NaN) custom");
+	expect_expr_val("nanm(0)", a, 6, &opts_custom, 0.0, 0.0, "nanm(0)");
+	expect_expr_val("nanm(3.5)", a, 6, &opts_custom, 0.0, 0.0, "nanm(3.5)");
+	expect_expr_val("nanm(-7.25)", a, 6, &opts_custom, 0.0, 0.0, "nanm(-7.25)");
+	expect_expr_val("nanm(A[2])", a, 6, &opts_custom, 0.0, 0.0, "nanm(+inf) == 0");
+	expect_expr_val("nanm(A[3])", a, 6, &opts_custom, 0.0, 0.0, "nanm(-inf) == 0");
+
+	/* Multi-lane chunk check mixing finite, NaN, and +/-Inf */
+	{
+		double c0[5] = {nanv, pinf, ninf, 0.0, 4.0};
+		const double *in1[1] = {c0};
+		double w_nan[5] = {0.0, pinf, ninf, 0.0, 4.0};
+		double w_nanm[5] = {1.0, 0.0, 0.0, 0.0, 0.0};
+		double w_recip[5] = {nanv, 0.0, 0.0, 0.0, 0.25};
+		expect_chunk("nan(A[0])", in1, 1, 5, &opts_custom, w_nan, 0.0, "chunk nan()");
+		expect_chunk("nanm(A[0])", in1, 1, 5, &opts_custom, w_nanm, 0.0, "chunk nanm()");
+		expect_chunk("recip(A[0])", in1, 1, 5, &opts_custom, w_recip, 1e-14, "chunk recip()");
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* 15. Tier 1 CT transforms: h2c(x) and c2h(x)                               */
+/* ------------------------------------------------------------------------- */
+static void test_tier1_h2c_c2h(void) {
+	double a[1] = {0.0};
+	double nanv = calc_expr_nan();
+	calc_eval_opts_t opts_custom;
+	calc_eval_opts_init(&opts_custom);
+	opts_custom.illegal_value = -42.5;
+
+	/* Exact spot values for h2c(x) */
+	expect_expr_val("h2c(-1500)", a, 1, &opts_custom, 0.0, 0.0, "h2c(-1500) clamp");
+	expect_expr_val("h2c(-1000)", a, 1, &opts_custom, 0.0, 0.0, "h2c(-1000) air");
+	expect_expr_val("h2c(-500)", a, 1, &opts_custom, 500.0, 1e-12, "h2c(-500)");
+	expect_expr_val("h2c(-100)", a, 1, &opts_custom, 900.0, 1e-12, "h2c(-100) window lo");
+	expect_expr_val("h2c(-50)", a, 1, &opts_custom, 1400.0, 1e-12, "h2c(-50) mid boost");
+	expect_expr_val("h2c(0)", a, 1, &opts_custom, 1900.0, 1e-12, "h2c(0) soft tissue");
+	expect_expr_val("h2c(50)", a, 1, &opts_custom, 2400.0, 1e-12, "h2c(50)");
+	expect_expr_val("h2c(100)", a, 1, &opts_custom, 2900.0, 1e-12, "h2c(100) window hi");
+	expect_expr_val("h2c(1000)", a, 1, &opts_custom, 3800.0, 1e-12, "h2c(1000) bone");
+	expect_expr_val("h2c(NaN)", a, 1, &opts_custom, nanv, 0.0, "h2c(NaN)");
+
+	/* Exact spot values for c2h(x) */
+	expect_expr_val("c2h(0)", a, 1, &opts_custom, -1000.0, 1e-12, "c2h(0)");
+	expect_expr_val("c2h(500)", a, 1, &opts_custom, -500.0, 1e-12, "c2h(500)");
+	expect_expr_val("c2h(900)", a, 1, &opts_custom, -100.0, 1e-12, "c2h(900)");
+	expect_expr_val("c2h(1400)", a, 1, &opts_custom, -50.0, 1e-12, "c2h(1400)");
+	expect_expr_val("c2h(1900)", a, 1, &opts_custom, 0.0, 1e-12, "c2h(1900)");
+	expect_expr_val("c2h(2900)", a, 1, &opts_custom, 100.0, 1e-12, "c2h(2900)");
+	expect_expr_val("c2h(3800)", a, 1, &opts_custom, 1000.0, 1e-12, "c2h(3800)");
+	expect_expr_val("c2h(NaN)", a, 1, &opts_custom, nanv, 0.0, "c2h(NaN)");
+
+	/* Round-trip c2h(h2c(x)) == x for all x >= -1000; clamped below -1000 */
+	{
+		static const double xs[] = {
+			-1000.0, -999.5, -500.0, -100.5, -100.0, -99.5, -50.0,
+			-0.25, 0.0, 0.25, 50.0, 99.5, 100.0, 100.5, 250.0, 1000.0, 3000.0
+		};
+		const size_t nx = sizeof(xs) / sizeof(xs[0]);
+		const double *in1[1] = {xs};
+		expect_chunk("c2h(h2c(A[0]))", in1, 1, nx, &opts_custom, xs, 1e-12,
+		             "c2h(h2c(x)) round-trip");
+		expect_expr_val("c2h(h2c(-1500))", a, 1, &opts_custom, -1000.0, 1e-12,
+		                "c2h(h2c(-1500)) clamped to -1000");
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* 16. Tier 1 normal tail transforms: ztop, ztopc, ptoz, ptozc               */
+/* ------------------------------------------------------------------------- */
+static void test_tier1_ztop_ptoz(void) {
+	double a[1] = {0.0};
+	double nanv = calc_expr_nan();
+	calc_eval_opts_t opts_nan, opts_zero, opts_custom;
+	calc_eval_opts_init(&opts_nan);
+	calc_eval_opts_init(&opts_zero);
+	opts_zero.illegal_value = 0.0;
+	calc_eval_opts_init(&opts_custom);
+	opts_custom.illegal_value = -42.5;
+
+	/* ztop(z) */
+	expect_expr_val("ztop(0)", a, 1, &opts_custom, 0.5, 1e-14, "ztop(0)");
+	expect_expr_val("ztop(1.959963984540054)", a, 1, &opts_custom, 0.025, 1e-12, "ztop(1.96)");
+	expect_expr_val("ztop(-1.959963984540054)", a, 1, &opts_custom, 0.975, 1e-12, "ztop(-1.96)");
+	expect_expr_val("ztop(-9.0)", a, 1, &opts_custom, 1.0, 0.0, "ztop(-9.0) == 1.0");
+	expect_expr_val("ztop(9.0)", a, 1, &opts_custom, 0.0, 0.0, "ztop(9.0) == 0.0");
+	expect_expr_val("ztop(-8.2924)", a, 1, &opts_custom, 1.0, 0.0, "ztop(-8.2924) == 1.0");
+	expect_expr_val("ztop(8.2924)", a, 1, &opts_custom, 0.0, 0.0, "ztop(8.2924) == 0.0");
+	expect_expr_val("ztop(NaN)", a, 1, &opts_custom, nanv, 0.0, "ztop(NaN)");
+
+	/* ztopc(z) */
+	expect_expr_val("ztopc(0)", a, 1, &opts_custom, 0.5, 1e-14, "ztopc(0)");
+	expect_expr_val("ztopc(1.959963984540054)", a, 1, &opts_custom, 0.025, 1e-12, "ztopc(1.96)");
+	expect_expr_val("ztopc(NaN)", a, 1, &opts_custom, nanv, 0.0, "ztopc(NaN)");
+	{
+		double zc_m9 = 0.0, zc_m829 = 0.0, zc_p9 = 0.0;
+		if (eval_scalar_1("ztopc(-9.0)", a, 1, &opts_custom, &zc_m9, "ztopc(-9.0)") &&
+		    eval_scalar_1("ztopc(-8.29)", a, 1, &opts_custom, &zc_m829, "ztopc(-8.29)")) {
+			check_cond(same_double_bits(zc_m9, zc_m829),
+			           "ztopc(-9.0) == ztopc(-8.29)", "expected identical clamped value");
+		}
+		if (eval_scalar_1("ztopc(9.0)", a, 1, &opts_custom, &zc_p9, "ztopc(9.0)")) {
+			check_cond(calc_expr_isfinite(zc_p9) && zc_p9 > 0.0,
+			           "ztopc(9.0) > 0.0", "expected positive finite tail probability");
+			check_near(zc_p9, 0.5 * erfc(9.0 * 0.70710678118654752440), 1e-12,
+			           "ztopc(9.0) exact tail");
+		}
+	}
+
+	/* ptoz(p): out-of-(0,1) returns 0.0 (even when illegal_value != 0) */
+	expect_expr_val("ptoz(0.0)", a, 1, &opts_custom, 0.0, 0.0, "ptoz(0.0) == 0.0");
+	expect_expr_val("ptoz(1.0)", a, 1, &opts_custom, 0.0, 0.0, "ptoz(1.0) == 0.0");
+	expect_expr_val("ptoz(-0.1)", a, 1, &opts_custom, 0.0, 0.0, "ptoz(-0.1) == 0.0");
+	expect_expr_val("ptoz(1.1)", a, 1, &opts_custom, 0.0, 0.0, "ptoz(1.1) == 0.0");
+	expect_expr_val("ptoz(0.5)", a, 1, &opts_custom, 0.0, 1e-12, "ptoz(0.5) == 0.0");
+	expect_expr_val("ptoz(0.025)", a, 1, &opts_custom, 1.959963984540054, 1e-11, "ptoz(0.025)");
+	expect_expr_val("ptoz(0.975)", a, 1, &opts_custom, -1.959963984540054, 1e-11, "ptoz(0.975)");
+	expect_expr_val("ptoz(NaN)", a, 1, &opts_custom, nanv, 0.0, "ptoz(NaN)");
+
+	/* ptozc(p): 0 -> 13, 1 -> -13, out-of-[0,1] -> illegal_value, NaN -> NaN */
+	expect_expr_val("ptozc(0.0)", a, 1, &opts_custom, 13.0, 0.0, "ptozc(0.0) == 13.0");
+	expect_expr_val("ptozc(1.0)", a, 1, &opts_custom, -13.0, 0.0, "ptozc(1.0) == -13.0");
+	expect_expr_val("ptozc(0.5)", a, 1, &opts_custom, 0.0, 1e-12, "ptozc(0.5) == 0.0");
+	expect_expr_val("ptozc(0.025)", a, 1, &opts_custom, 1.959963984540054, 1e-11, "ptozc(0.025)");
+	expect_expr_val("ptozc(0.975)", a, 1, &opts_custom, -1.959963984540054, 1e-11, "ptozc(0.975)");
+	expect_expr_val("ptozc(-0.1)", a, 1, &opts_nan, nanv, 0.0, "ptozc(-0.1) -nan");
+	expect_expr_val("ptozc(-0.1)", a, 1, &opts_zero, 0.0, 0.0, "ptozc(-0.1) -zero");
+	expect_expr_val("ptozc(-0.1)", a, 1, &opts_custom, -42.5, 0.0, "ptozc(-0.1) custom");
+	expect_expr_val("ptozc(1.1)", a, 1, &opts_nan, nanv, 0.0, "ptozc(1.1) -nan");
+	expect_expr_val("ptozc(1.1)", a, 1, &opts_zero, 0.0, 0.0, "ptozc(1.1) -zero");
+	expect_expr_val("ptozc(1.1)", a, 1, &opts_custom, -42.5, 0.0, "ptozc(1.1) custom");
+	expect_expr_val("ptozc(NaN)", a, 1, &opts_custom, nanv, 0.0, "ptozc(NaN)");
+
+	/* Round-trip ptoz(ztop(z)) == z and ptozc(ztopc(z)) == z for z in [-6, 6].
+	 * Near z = -6, p = 1 - Q(6) loses ~9 digits to IEEE-754 double quantization
+	 * around 1.0, so allow 1e-7 for z < -4 and 1e-11 elsewhere. */
+	{
+		static const double zs[] = {
+			-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, -0.5,
+			0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0
+		};
+		for (size_t i = 0; i < sizeof(zs) / sizeof(zs[0]); i++) {
+			double z = zs[i];
+			double tol = (z < -4.0) ? 1e-7 : 1e-11;
+			char l1[64], l2[64];
+			snprintf(l1, sizeof(l1), "ptoz(ztop(%.1f))", z);
+			snprintf(l2, sizeof(l2), "ptozc(ztopc(%.1f))", z);
+			expect_expr_val("ptoz(ztop(A[0]))", &z, 1, &opts_custom, z, tol, l1);
+			expect_expr_val("ptozc(ztopc(A[0]))", &z, 1, &opts_custom, z, tol, l2);
+		}
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* 17. Tier 1 deterministic PRNG: rand(), randn(), voxel_offset invariance   */
+/* ------------------------------------------------------------------------- */
+static void check_prng_width_invariance(const char *expr, const double *in0,
+                                        size_t nvox, uint64_t seed,
+                                        double *out_ref, const char *label) {
+	static const size_t widths[] = {1, 3, 7, 64};
+	char err[CALC_ERR_BUF_SIZE];
+	calc_eval_opts_t opts;
+	calc_eval_opts_init(&opts);
+	opts.rand_seed = seed;
+
+	calc_program_t *prog = calc_compile(expr, 1, 1, err, sizeof(err));
+	check_cond(prog != NULL, label, err);
+	if (!prog) return;
+
+	double *cur = (double *)malloc(nvox * sizeof(double));
+	if (!cur) {
+		check_cond(0, label, "OOM");
+		calc_program_free(prog);
+		return;
+	}
+
+	for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+		size_t w = widths[wi];
+		double *dst = (wi == 0) ? out_ref : cur;
+		calc_ctx_t *ctx = calc_ctx_create(prog, w, &opts);
+		check_cond(ctx != NULL, label, "ctx create failed");
+		if (!ctx) break;
+		for (size_t off = 0; off < nvox; off += w) {
+			size_t n = (off + w <= nvox) ? w : (nvox - off);
+			const double *ptrs[1] = {in0 + off};
+			calc_ctx_set_voxel_offset(ctx, (uint64_t)off);
+			calc_status_t st = calc_eval_chunk(ctx, n, ptrs, dst + off,
+			                                   NULL, 0, err, sizeof(err));
+			check_cond(st == CALC_OK, label, err);
+		}
+		calc_ctx_free(ctx);
+		if (wi > 0) {
+			int diffs = 0;
+			for (size_t i = 0; i < nvox; i++) {
+				if (!same_double_bits(out_ref[i], cur[i]))
+					diffs++;
+			}
+			char sub[128];
+			snprintf(sub, sizeof(sub), "%s width=%zu bit-identical to width=1", label, w);
+			check_cond(diffs == 0, sub, "PRNG output depended on eval_width");
+		}
+	}
+
+	free(cur);
+	calc_program_free(prog);
+}
+
+static void test_tier1_prng(void) {
+	enum { NVOX = 256 };
+	double in0[NVOX];
+	double r_s42[NVOX], r_s43[NVOX], r_s0[NVOX], r_s1[NVOX];
+	double rn_s42[NVOX], rn_s43[NVOX], rn_s0[NVOX];
+	double mix_out[NVOX], loop_out[NVOX], cond_out[NVOX];
+
+	for (int i = 0; i < NVOX; i++) {
+		in0[i] = (i % 2 == 0) ? (double)(i + 1) : -(double)(i + 1);
+	}
+
+	/* Bit-identity across eval_width = 1, 3, 7, 64 for rand(), randn(), and compound exprs */
+	check_prng_width_invariance("rand()", in0, NVOX, 42ULL, r_s42, "rand() seed=42");
+	check_prng_width_invariance("rand()", in0, NVOX, 43ULL, r_s43, "rand() seed=43");
+	check_prng_width_invariance("rand()", in0, NVOX, 0ULL, r_s0, "rand() seed=0");
+	check_prng_width_invariance("rand()", in0, NVOX, 1ULL, r_s1, "rand() seed=1");
+	check_prng_width_invariance("randn()", in0, NVOX, 42ULL, rn_s42, "randn() seed=42");
+	check_prng_width_invariance("randn()", in0, NVOX, 43ULL, rn_s43, "randn() seed=43");
+	check_prng_width_invariance("randn()", in0, NVOX, 0ULL, rn_s0, "randn() seed=0");
+	check_prng_width_invariance("A[0] + rand() - 0.5 * randn()", in0, NVOX, 42ULL,
+	                            mix_out, "compound rand/randn");
+	check_prng_width_invariance("s = 0; for { i in [0:4) } { s = s + rand() + randn(); }; s",
+	                            in0, NVOX, 42ULL, loop_out, "for-loop rand/randn");
+	check_prng_width_invariance("if (A[0] > 0) rand() else randn()", in0, NVOX, 42ULL,
+	                            cond_out, "if-else rand/randn");
+
+	/* rand(): range [0, 1), finite, non-constant, reasonable mean */
+	{
+		int bad_range = 0;
+		double mn = r_s42[0], mx = r_s42[0], sum = 0.0;
+		for (int i = 0; i < NVOX; i++) {
+			double v = r_s42[i];
+			if (!calc_expr_isfinite(v) || v < 0.0 || v >= 1.0)
+				bad_range++;
+			if (v < mn) mn = v;
+			if (v > mx) mx = v;
+			sum += v;
+		}
+		double mean = sum / (double)NVOX;
+		check_cond(bad_range == 0, "rand() in [0, 1)", "out-of-range or non-finite value");
+		check_cond(mx - mn > 0.5, "rand() non-constant", "range too narrow");
+		check_cond(mean > 0.25 && mean < 0.75, "rand() mean near 0.5", "mean out of bounds");
+	}
+
+	/* randn(): finite, both signs, normal-like mean and SD */
+	{
+		int nonfinite = 0;
+		double mn = rn_s42[0], mx = rn_s42[0], sum = 0.0, s2 = 0.0;
+		for (int i = 0; i < NVOX; i++) {
+			double v = rn_s42[i];
+			if (!calc_expr_isfinite(v)) nonfinite++;
+			if (v < mn) mn = v;
+			if (v > mx) mx = v;
+			sum += v;
+		}
+		double mean = sum / (double)NVOX;
+		for (int i = 0; i < NVOX; i++) {
+			double d = rn_s42[i] - mean;
+			s2 += d * d;
+		}
+		double sd = sqrt(s2 / (double)(NVOX - 1));
+		check_cond(nonfinite == 0, "randn() all finite", "non-finite value");
+		check_cond(mn < -1.0 && mx > 1.0, "randn() spans negative & positive", "degenerate range");
+		check_cond(mean > -0.5 && mean < 0.5, "randn() mean near 0", "mean out of bounds");
+		check_cond(sd > 0.5 && sd < 1.5, "randn() sd near 1", "sd out of bounds");
+	}
+
+	/* Different seeds produce different sequences */
+	{
+		int d_42_43 = 0, d_42_0 = 0, d_42_1 = 0, dn_42_43 = 0, dn_42_0 = 0;
+		for (int i = 0; i < NVOX; i++) {
+			if (!same_double_bits(r_s42[i], r_s43[i])) d_42_43++;
+			if (!same_double_bits(r_s42[i], r_s0[i])) d_42_0++;
+			if (!same_double_bits(r_s42[i], r_s1[i])) d_42_1++;
+			if (!same_double_bits(rn_s42[i], rn_s43[i])) dn_42_43++;
+			if (!same_double_bits(rn_s42[i], rn_s0[i])) dn_42_0++;
+		}
+		check_cond(d_42_43 == NVOX, "rand() seed 42 != 43", "unexpected match");
+		check_cond(d_42_0 == NVOX, "rand() seed 42 != 0", "unexpected match");
+		check_cond(d_42_1 == NVOX, "rand() seed 42 != 1", "unexpected match");
+		check_cond(dn_42_43 == NVOX, "randn() seed 42 != 43", "unexpected match");
+		check_cond(dn_42_0 == NVOX, "randn() seed 42 != 0", "unexpected match");
+	}
+
+	/* Non-zero starting voxel_offset matches corresponding slice of full run */
+	{
+		char err[CALC_ERR_BUF_SIZE];
+		calc_eval_opts_t opts;
+		calc_eval_opts_init(&opts);
+		opts.rand_seed = 42ULL;
+		calc_program_t *prog = calc_compile("rand()", 1, 1, err, sizeof(err));
+		check_cond(prog != NULL, "voxel_offset slice compile", err);
+		if (prog) {
+			calc_ctx_t *ctx = calc_ctx_create(prog, 64, &opts);
+			check_cond(ctx != NULL, "voxel_offset slice ctx", "OOM");
+			if (ctx) {
+				double slice[64];
+				const double *ptrs[1] = {in0 + 100};
+				calc_ctx_set_voxel_offset(ctx, 100ULL);
+				calc_status_t st = calc_eval_chunk(ctx, 64, ptrs, slice,
+				                                   NULL, 0, err, sizeof(err));
+				check_cond(st == CALC_OK, "voxel_offset slice eval", err);
+				int diffs = 0;
+				for (int i = 0; i < 64; i++) {
+					if (!same_double_bits(slice[i], r_s42[100 + i]))
+						diffs++;
+				}
+				check_cond(diffs == 0, "voxel_offset=100 matches [100..163] bit-identically",
+				           "offset mismatch");
+				calc_ctx_free(ctx);
+			}
+			calc_program_free(prog);
+		}
+	}
+
+	/* Distinct calls in same expression: rand() - rand() and randn() - randn() nonzero */
+	{
+		double diff_r[32], diff_rn[32];
+		char err[CALC_ERR_BUF_SIZE];
+		calc_eval_opts_t opts;
+		calc_eval_opts_init(&opts);
+		opts.rand_seed = 42ULL;
+		const double *ptrs[1] = {in0};
+
+		calc_program_t *pr = calc_compile("rand() - rand()", 1, 1, err, sizeof(err));
+		calc_program_t *prn = calc_compile("randn() - randn()", 1, 1, err, sizeof(err));
+		check_cond(pr != NULL && prn != NULL, "rand()-rand() compile", err);
+		if (pr && prn) {
+			calc_ctx_t *cr = calc_ctx_create(pr, 32, &opts);
+			calc_ctx_t *crn = calc_ctx_create(prn, 32, &opts);
+			if (cr && crn) {
+				calc_ctx_set_voxel_offset(cr, 0ULL);
+				calc_ctx_set_voxel_offset(crn, 0ULL);
+				check_cond(calc_eval_chunk(cr, 32, ptrs, diff_r, NULL, 0, err, sizeof(err)) == CALC_OK,
+				           "rand()-rand() eval", err);
+				check_cond(calc_eval_chunk(crn, 32, ptrs, diff_rn, NULL, 0, err, sizeof(err)) == CALC_OK,
+				           "randn()-randn() eval", err);
+				int nz_r = 0, nz_rn = 0;
+				for (int i = 0; i < 32; i++) {
+					if (diff_r[i] != 0.0) nz_r++;
+					if (diff_rn[i] != 0.0) nz_rn++;
+				}
+				check_cond(nz_r == 32, "rand() - rand() nonzero across lanes", "identical draws");
+				check_cond(nz_rn == 32, "randn() - randn() nonzero across lanes", "identical draws");
+			}
+			if (cr) calc_ctx_free(cr);
+			if (crn) calc_ctx_free(crn);
+		}
+		if (pr) calc_program_free(pr);
+		if (prn) calc_program_free(prn);
+	}
+
+	/* Distinct values across for-loop iterations & comprehensions */
+	{
+		calc_eval_opts_t opts;
+		calc_eval_opts_init(&opts);
+		opts.rand_seed = 42ULL;
+		expect_expr_val(
+			"prev = -1; same = 0; "
+			"for { i in [0:5) } { r = rand(); if (r == prev) { same = same + 1; }; prev = r; }; "
+			"same",
+			in0, 1, &opts, 0.0, 0.0, "rand() distinct across for iterations");
+		expect_expr_val(
+			"prev = randn(); same = 0; "
+			"for { i in [0:5) } { r = randn(); if (r == prev) { same = same + 1; }; prev = r; }; "
+			"same",
+			in0, 1, &opts, 0.0, 0.0, "randn() distinct across for iterations");
+		expect_expr_val(
+			"V = { i in [0:4) | rand() }; "
+			"(V[0] != V[1]) + (V[1] != V[2]) + (V[2] != V[3]) + (V[0] != V[2])",
+			in0, 1, &opts, 4.0, 0.0, "rand() distinct in comprehension");
+		expect_expr_val(
+			"V = { i in [0:4) | randn() }; "
+			"(V[0] != V[1]) + (V[1] != V[2]) + (V[2] != V[3]) + (V[0] != V[2])",
+			in0, 1, &opts, 4.0, 0.0, "randn() distinct in comprehension");
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* 18. Tier 1 vector reductions: std, median, perc                           */
+/* ------------------------------------------------------------------------- */
+static void test_tier1_reductions(void) {
+	double a[4] = {2.0, 4.0, 6.0, 8.0};
+	double nanv = calc_expr_nan();
+
+	calc_eval_opts_t prop_nan, ign_nan, ign_zero, ign_custom, prop_zero, prop_custom;
+	calc_eval_opts_init(&prop_nan);
+	calc_eval_opts_init(&prop_zero);
+	prop_zero.illegal_value = 0.0;
+	calc_eval_opts_init(&prop_custom);
+	prop_custom.illegal_value = -42.5;
+	calc_eval_opts_init(&ign_nan);
+	ign_nan.propagate_nan = 0;
+	calc_eval_opts_init(&ign_zero);
+	ign_zero.propagate_nan = 0;
+	ign_zero.illegal_value = 0.0;
+	calc_eval_opts_init(&ign_custom);
+	ign_custom.propagate_nan = 0;
+	ign_custom.illegal_value = -42.5;
+
+	/* std(V) & std(e1, e2, ...) */
+	expect_expr_val("std([2, 4, 4, 4, 5, 5, 7, 9])", a, 4, &prop_nan,
+	                sqrt(32.0 / 7.0), 1e-13, "std(V) 8-elem");
+	expect_expr_val("std([1, 2, 3, 4, 5])", a, 4, &prop_nan,
+	                sqrt(2.5), 1e-13, "std(V) 5-elem");
+	expect_expr_val("std([5, 5, 5])", a, 4, &prop_nan, 0.0, 0.0, "std(V) constant");
+	expect_expr_val("std([1000000001, 1000000002, 1000000003])", a, 4, &prop_nan,
+	                1.0, 1e-12, "std(V) 2-pass stability");
+	expect_expr_val("std(A)", a, 4, &prop_nan, sqrt(20.0 / 3.0), 1e-13, "std(A)");
+	expect_expr_val("std(2, 4, 6)", a, 4, &prop_nan, 2.0, 1e-13, "std(2,4,6) sugar");
+	expect_expr_val("std(1, 2, 3, 4, 5)", a, 4, &prop_nan, sqrt(2.5), 1e-13, "std 5-arg sugar");
+	expect_expr_val("std(A[0], A[1], A[2])", a, 4, &prop_nan, 2.0, 1e-13, "std(A[0..2]) sugar");
+
+	/* std: -propagate_nan vs -ignore_nan and < 2 elements -> illegal_value */
+	expect_expr_val("std([2, NaN, 6])", a, 4, &prop_nan, nanv, 0.0, "std prop NaN");
+	expect_expr_val("std([2, NaN, 6])", a, 4, &ign_nan, sqrt(8.0), 1e-13, "std ign NaN");
+	expect_expr_val("std(2, NaN, 6)", a, 4, &prop_nan, nanv, 0.0, "std sugar prop NaN");
+	expect_expr_val("std(2, NaN, 6)", a, 4, &ign_nan, sqrt(8.0), 1e-13, "std sugar ign NaN");
+
+	expect_expr_val("std([5])", a, 4, &prop_nan, nanv, 0.0, "std 1-elem -nan");
+	expect_expr_val("std([5])", a, 4, &prop_zero, 0.0, 0.0, "std 1-elem -zero");
+	expect_expr_val("std([5])", a, 4, &prop_custom, -42.5, 0.0, "std 1-elem custom");
+	expect_expr_val("std([0:0))", a, 4, &prop_nan, nanv, 0.0, "std empty -nan");
+	expect_expr_val("std([0:0))", a, 4, &prop_zero, 0.0, 0.0, "std empty -zero");
+	expect_expr_val("std([0:0))", a, 4, &prop_custom, -42.5, 0.0, "std empty custom");
+	expect_expr_val("std([5, NaN])", a, 4, &ign_nan, nanv, 0.0, "std ign 1-valid -nan");
+	expect_expr_val("std([5, NaN])", a, 4, &ign_zero, 0.0, 0.0, "std ign 1-valid -zero");
+	expect_expr_val("std([5, NaN])", a, 4, &ign_custom, -42.5, 0.0, "std ign 1-valid custom");
+	expect_expr_val("std([NaN, NaN])", a, 4, &ign_custom, -42.5, 0.0, "std ign all-NaN custom");
+
+	/* median(V) & median(e1, e2, ...): odd, even, unsorted, duplicates, large (>16) */
+	expect_expr_val("median([7.5])", a, 4, &prop_nan, 7.5, 0.0, "median 1-elem");
+	expect_expr_val("median([9, 1, 5])", a, 4, &prop_nan, 5.0, 0.0, "median odd unsorted");
+	expect_expr_val("median([50, 10, 40, 20, 30])", a, 4, &prop_nan, 30.0, 0.0, "median 5-elem unsorted");
+	expect_expr_val("median([40, 10, 30, 20])", a, 4, &prop_nan, 25.0, 0.0, "median even unsorted");
+	expect_expr_val("median([-4, 2, -4, 8, 2, 0])", a, 4, &prop_nan, 1.0, 0.0, "median dups/negs");
+	expect_expr_val("median([19, 3, 15, 7, 11, 1, 17, 5, 13, 9, 18, 2, 14, 6, 10, 16, 4, 12, 8])",
+	                a, 4, &prop_nan, 10.0, 0.0, "median 19-elem unsorted");
+	expect_expr_val("median([20, 1, 19, 2, 18, 3, 17, 4, 16, 5, 15, 6, 14, 7, 13, 8, 12, 9, 11, 10])",
+	                a, 4, &prop_nan, 10.5, 0.0, "median 20-elem unsorted");
+	expect_expr_val("median(A)", a, 4, &prop_nan, 5.0, 0.0, "median(A)");
+	expect_expr_val("median(9, 1, 5)", a, 4, &prop_nan, 5.0, 0.0, "median odd sugar");
+	expect_expr_val("median(40, 10, 30, 20)", a, 4, &prop_nan, 25.0, 0.0, "median even sugar");
+	expect_expr_val("median(A[2], A[0], A[1])", a, 4, &prop_nan, 4.0, 0.0, "median(A[...]) sugar");
+
+	/* median: -propagate_nan vs -ignore_nan and empty/all-NaN -> illegal_value */
+	expect_expr_val("median([10, NaN, 2, 6])", a, 4, &prop_nan, nanv, 0.0, "median prop NaN");
+	expect_expr_val("median([10, NaN, 2, 6])", a, 4, &ign_nan, 6.0, 0.0, "median ign NaN odd");
+	expect_expr_val("median([10, NaN, 2, 6, 14])", a, 4, &ign_nan, 8.0, 0.0, "median ign NaN even");
+	expect_expr_val("median(10, NaN, 2, 6)", a, 4, &prop_nan, nanv, 0.0, "median sugar prop NaN");
+	expect_expr_val("median(10, NaN, 2, 6)", a, 4, &ign_nan, 6.0, 0.0, "median sugar ign NaN");
+	expect_expr_val("median([0:0))", a, 4, &prop_nan, nanv, 0.0, "median empty -nan");
+	expect_expr_val("median([0:0))", a, 4, &prop_zero, 0.0, 0.0, "median empty -zero");
+	expect_expr_val("median([0:0))", a, 4, &prop_custom, -42.5, 0.0, "median empty custom");
+	expect_expr_val("median([NaN, NaN])", a, 4, &ign_nan, nanv, 0.0, "median all-NaN -nan");
+	expect_expr_val("median([NaN, NaN])", a, 4, &ign_zero, 0.0, 0.0, "median all-NaN -zero");
+	expect_expr_val("median([NaN, NaN])", a, 4, &ign_custom, -42.5, 0.0, "median all-NaN custom");
+
+	/* perc(V, p): p = 0, 25, 50, 75, 100 on odd, even, and 20-element unsorted vectors */
+	expect_expr_val("perc([50, 10, 40, 20, 30], 0)", a, 4, &prop_nan, 10.0, 1e-14, "perc odd p=0");
+	expect_expr_val("perc([50, 10, 40, 20, 30], 25)", a, 4, &prop_nan, 20.0, 1e-14, "perc odd p=25");
+	expect_expr_val("perc([50, 10, 40, 20, 30], 50)", a, 4, &prop_nan, 30.0, 1e-14, "perc odd p=50");
+	expect_expr_val("perc([50, 10, 40, 20, 30], 75)", a, 4, &prop_nan, 40.0, 1e-14, "perc odd p=75");
+	expect_expr_val("perc([50, 10, 40, 20, 30], 100)", a, 4, &prop_nan, 50.0, 1e-14, "perc odd p=100");
+
+	expect_expr_val("perc([40, 10, 30, 20], 0)", a, 4, &prop_nan, 10.0, 1e-14, "perc even p=0");
+	expect_expr_val("perc([40, 10, 30, 20], 25)", a, 4, &prop_nan, 17.5, 1e-14, "perc even p=25");
+	expect_expr_val("perc([40, 10, 30, 20], 50)", a, 4, &prop_nan, 25.0, 1e-14, "perc even p=50");
+	expect_expr_val("perc([40, 10, 30, 20], 75)", a, 4, &prop_nan, 32.5, 1e-14, "perc even p=75");
+	expect_expr_val("perc([40, 10, 30, 20], 100)", a, 4, &prop_nan, 40.0, 1e-14, "perc even p=100");
+
+	expect_expr_val("perc([20, 1, 19, 2, 18, 3, 17, 4, 16, 5, 15, 6, 14, 7, 13, 8, 12, 9, 11, 10], 25)",
+	                a, 4, &prop_nan, 5.75, 1e-13, "perc 20-elem p=25");
+	expect_expr_val("perc([20, 1, 19, 2, 18, 3, 17, 4, 16, 5, 15, 6, 14, 7, 13, 8, 12, 9, 11, 10], 75)",
+	                a, 4, &prop_nan, 15.25, 1e-13, "perc 20-elem p=75");
+
+	/* Exact identities: perc(V, 0)==min(V), perc(V, 50)==median(V), perc(V, 100)==max(V) */
+	expect_expr_val("V = [40, 10, 30, 20, 15, 35]; "
+	                "(perc(V, 0) == min(V)) + (perc(V, 50) == median(V)) + (perc(V, 100) == max(V))",
+	                a, 4, &prop_nan, 3.0, 0.0, "perc 0/50/100 == min/median/max");
+	expect_expr_val("perc([7.5], 0) + perc([7.5], 50) + perc([7.5], 100)",
+	                a, 4, &prop_nan, 22.5, 0.0, "perc 1-elem");
+
+	/* perc: out-of-range p -> illegal_value; p == NaN -> NaN; empty/all-NaN -> illegal_value */
+	expect_expr_val("perc([1, 2, 3], -0.1)", a, 4, &prop_nan, nanv, 0.0, "perc p<0 -nan");
+	expect_expr_val("perc([1, 2, 3], -0.1)", a, 4, &prop_zero, 0.0, 0.0, "perc p<0 -zero");
+	expect_expr_val("perc([1, 2, 3], -0.1)", a, 4, &prop_custom, -42.5, 0.0, "perc p<0 custom");
+	expect_expr_val("perc([1, 2, 3], 100.1)", a, 4, &prop_nan, nanv, 0.0, "perc p>100 -nan");
+	expect_expr_val("perc([1, 2, 3], 100.1)", a, 4, &prop_zero, 0.0, 0.0, "perc p>100 -zero");
+	expect_expr_val("perc([1, 2, 3], 100.1)", a, 4, &prop_custom, -42.5, 0.0, "perc p>100 custom");
+	expect_expr_val("perc([1, 2, 3], NaN)", a, 4, &prop_custom, nanv, 0.0, "perc p==NaN -> NaN");
+	expect_expr_val("perc([0:0)), 50)", a, 4, &prop_custom, -42.5, 0.0, "perc empty custom");
+	expect_expr_val("perc([NaN, NaN], 50)", a, 4, &ign_custom, -42.5, 0.0, "perc all-NaN custom");
+	expect_expr_val("perc([10, NaN, 2, 6, 14], 50)", a, 4, &prop_nan, nanv, 0.0, "perc prop NaN");
+	expect_expr_val("perc([10, NaN, 2, 6, 14], 50)", a, 4, &ign_nan, 8.0, 1e-14, "perc ign NaN p=50");
+	expect_expr_val("perc([10, NaN, 2, 6, 14], 25)", a, 4, &ign_nan, 5.0, 1e-14, "perc ign NaN p=25");
+	expect_expr_val("perc([10, NaN, 2, 6, 14], 0)", a, 4, &ign_nan, 2.0, 1e-14, "perc ign NaN p=0");
+	expect_expr_val("perc([10, NaN, 2, 6, 14], 100)", a, 4, &ign_nan, 14.0, 1e-14, "perc ign NaN p=100");
+
+	/* Multi-lane chunk with varying NaN patterns & voxel-varying percentile p */
+	{
+		double c0[4] = {10.0, 10.0, nanv, nanv};
+		double c1[4] = {2.0, nanv, 5.0, nanv};
+		double c2[4] = {8.0, 2.0, nanv, nanv};
+		double c3[4] = {4.0, 6.0, nanv, nanv};
+		double cp[4] = {25.0, 50.0, 50.0, 50.0};
+		const double *in4[4] = {c0, c1, c2, c3};
+		const double *in5[5] = {c0, c1, c2, c3, cp};
+		double w_std_ign[4] = {sqrt(40.0 / 3.0), 4.0, -42.5, -42.5};
+		double w_med_ign[4] = {6.0, 6.0, 5.0, -42.5};
+		double w_perc_ign[4] = {3.5, 6.0, 5.0, -42.5};
+		expect_chunk("std(A)", in4, 4, 4, &ign_custom, w_std_ign, 1e-13, "chunk std(A) ign");
+		expect_chunk("median(A)", in4, 4, 4, &ign_custom, w_med_ign, 1e-13, "chunk median(A) ign");
+		expect_chunk("perc([A[0], A[1], A[2], A[3]], A[4])", in5, 5, 4, &ign_custom,
+		             w_perc_ign, 1e-13, "chunk perc varying p ign");
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* 19. Tier 1 variable-name backwards compatibility & error paths            */
+/* ------------------------------------------------------------------------- */
+static void test_tier1_var_compat_and_errors(void) {
+	double a[4] = {1.0, 2.0, 3.0, 4.0};
+
+	/* CRITICAL: ALL 22 Tier 1 names MUST remain valid scalar variable names */
+	expect_expr_val(
+		"trunc = 1; sqr = 2; recip = 3; rem = 4; thr = 5; uthr = 6; "
+		"bin = 7; binv = 8; mas = 9; nan = 10; nanm = 11; "
+		"h2c = 12; c2h = 13; ztop = 14; ztopc = 15; ptoz = 16; ptozc = 17; "
+		"rand = 18; randn = 19; std = 20; median = 21; perc = 22; "
+		"trunc + sqr + recip + rem + thr + uthr + bin + binv + mas + nan + nanm + "
+		"h2c + c2h + ztop + ztopc + ptoz + ptozc + rand + randn + std + median + perc",
+		a, 4, NULL, 253.0, 0.0, "all 22 Tier 1 names as scalar vars");
+
+	/* Each Tier 1 name used simultaneously as a scalar variable AND a function call */
+	expect_expr_val("trunc = 2.9; trunc(trunc)", a, 4, NULL, 2.0, 0.0, "trunc var+fn");
+	expect_expr_val("sqr = 3; sqr(sqr)", a, 4, NULL, 9.0, 0.0, "sqr var+fn");
+	expect_expr_val("recip = 4; recip(recip)", a, 4, NULL, 0.25, 1e-14, "recip var+fn");
+	expect_expr_val("rem = 7.9; rem(rem, 3.8)", a, 4, NULL, 1.0, 1e-14, "rem var+fn");
+	expect_expr_val("thr = 5; thr(thr, 4)", a, 4, NULL, 5.0, 0.0, "thr var+fn");
+	expect_expr_val("uthr = 5; uthr(uthr, 6)", a, 4, NULL, 5.0, 0.0, "uthr var+fn");
+	expect_expr_val("bin = 2; bin(bin)", a, 4, NULL, 1.0, 0.0, "bin var+fn");
+	expect_expr_val("binv = 0; binv(binv)", a, 4, NULL, 1.0, 0.0, "binv var+fn");
+	expect_expr_val("mas = 3; mas(mas, 1)", a, 4, NULL, 3.0, 0.0, "mas var+fn");
+	expect_expr_val("nan = 4; nan(nan)", a, 4, NULL, 4.0, 0.0, "nan var+fn");
+	expect_expr_val("nanm = 4; nanm(nanm)", a, 4, NULL, 0.0, 0.0, "nanm var+fn");
+	expect_expr_val("h2c = 0; h2c(h2c)", a, 4, NULL, 1900.0, 1e-12, "h2c var+fn");
+	expect_expr_val("c2h = 1900; c2h(c2h)", a, 4, NULL, 0.0, 1e-12, "c2h var+fn");
+	expect_expr_val("ztop = 0; ztop(ztop)", a, 4, NULL, 0.5, 1e-14, "ztop var+fn");
+	expect_expr_val("ztopc = 0; ztopc(ztopc)", a, 4, NULL, 0.5, 1e-14, "ztopc var+fn");
+	expect_expr_val("ptoz = 0.5; ptoz(ptoz)", a, 4, NULL, 0.0, 1e-12, "ptoz var+fn");
+	expect_expr_val("ptozc = 0.5; ptozc(ptozc)", a, 4, NULL, 0.0, 1e-12, "ptozc var+fn");
+	expect_expr_val("std = 2; std(std, 4, 6)", a, 4, NULL, 2.0, 1e-13, "std var+fn");
+	expect_expr_val("median = 5; median(median, 1, 9)", a, 4, NULL, 5.0, 0.0, "median var+fn");
+	expect_expr_val("perc = 50; perc([10, 20, 30], perc)", a, 4, NULL, 20.0, 1e-14, "perc var+fn");
+	{
+		double rv = 0.0, rnv = 0.0;
+		if (eval_scalar_1("rand = 10; rand + rand()", a, 4, NULL, &rv, "rand var+fn")) {
+			check_cond(rv >= 10.0 && rv < 11.0, "rand var+fn in [10, 11)", "out of range");
+		}
+		if (eval_scalar_1("randn = 10; randn + 0 * randn()", a, 4, NULL, &rnv, "randn var+fn")) {
+			check_near(rnv, 10.0, 0.0, "randn var+fn");
+		}
+	}
+
+	/* Output symbol binding + AST dump coverage for all 22 Tier 1 nodes */
+	{
+		char err[CALC_ERR_BUF_SIZE];
+		static const char *all22 =
+			"median = median(A); std = std(A); "
+			"trunc(A[0]) + sqr(A[0]) + recip(A[0]) + rem(A[0], A[1]) + "
+			"thr(A[0], 0) + uthr(A[0], 5) + bin(A[0]) + binv(A[0]) + "
+			"mas(A[0], A[1]) + nan(A[0]) + nanm(A[0]) + h2c(A[0]) + c2h(1900) + "
+			"ztop(A[0]) + ztopc(A[0]) + ptoz(0.5) + ptozc(0.5) + "
+			"rand() + randn() + std + median + perc(A, 50)";
+		calc_program_t *prog = calc_compile(all22, 4, 1, err, sizeof(err));
+		check_cond(prog != NULL, "all22 compile", err);
+		if (prog) {
+			check_cond(calc_program_find_output_symbol(prog, "median") >= 0,
+			           "find_output_symbol(median)", "expected >= 0");
+			check_cond(calc_program_find_output_symbol(prog, "std") >= 0,
+			           "find_output_symbol(std)", "expected >= 0");
+			char *dump = calc_program_dump(prog);
+			check_cond(dump != NULL && dump[0] != '\0', "all22 calc_program_dump", "empty dump");
+			free(dump);
+			calc_program_free(prog);
+		}
+	}
+
+	/* Compile-time arity & type error paths for all 22 Tier 1 functions */
+	expect_compile_fail("trunc()", 1, 1, "trunc 0 args");
+	expect_compile_fail("trunc(1, 2)", 1, 1, "trunc 2 args");
+	expect_compile_fail("trunc(A)", 1, 1, "trunc vector arg");
+	expect_compile_fail("sqr()", 1, 1, "sqr 0 args");
+	expect_compile_fail("sqr(1, 2)", 1, 1, "sqr 2 args");
+	expect_compile_fail("sqr(A)", 1, 1, "sqr vector arg");
+	expect_compile_fail("recip()", 1, 1, "recip 0 args");
+	expect_compile_fail("recip(1, 2)", 1, 1, "recip 2 args");
+	expect_compile_fail("rem(1)", 1, 1, "rem 1 arg");
+	expect_compile_fail("rem(1, 2, 3)", 1, 1, "rem 3 args");
+	expect_compile_fail("thr(1)", 1, 1, "thr 1 arg");
+	expect_compile_fail("thr(1, 2, 3)", 1, 1, "thr 3 args");
+	expect_compile_fail("uthr(1)", 1, 1, "uthr 1 arg");
+	expect_compile_fail("uthr(1, 2, 3)", 1, 1, "uthr 3 args");
+	expect_compile_fail("bin()", 1, 1, "bin 0 args");
+	expect_compile_fail("bin(1, 2)", 1, 1, "bin 2 args");
+	expect_compile_fail("binv()", 1, 1, "binv 0 args");
+	expect_compile_fail("binv(1, 2)", 1, 1, "binv 2 args");
+	expect_compile_fail("mas(1)", 1, 1, "mas 1 arg");
+	expect_compile_fail("mas(1, 2, 3)", 1, 1, "mas 3 args");
+	expect_compile_fail("nan()", 1, 1, "nan 0 args");
+	expect_compile_fail("nan(1, 2)", 1, 1, "nan 2 args");
+	expect_compile_fail("nanm()", 1, 1, "nanm 0 args");
+	expect_compile_fail("nanm(1, 2)", 1, 1, "nanm 2 args");
+	expect_compile_fail("h2c()", 1, 1, "h2c 0 args");
+	expect_compile_fail("h2c(1, 2)", 1, 1, "h2c 2 args");
+	expect_compile_fail("c2h()", 1, 1, "c2h 0 args");
+	expect_compile_fail("c2h(1, 2)", 1, 1, "c2h 2 args");
+	expect_compile_fail("ztop()", 1, 1, "ztop 0 args");
+	expect_compile_fail("ztop(1, 2)", 1, 1, "ztop 2 args");
+	expect_compile_fail("ztopc()", 1, 1, "ztopc 0 args");
+	expect_compile_fail("ztopc(1, 2)", 1, 1, "ztopc 2 args");
+	expect_compile_fail("ptoz()", 1, 1, "ptoz 0 args");
+	expect_compile_fail("ptoz(1, 2)", 1, 1, "ptoz 2 args");
+	expect_compile_fail("ptozc()", 1, 1, "ptozc 0 args");
+	expect_compile_fail("ptozc(1, 2)", 1, 1, "ptozc 2 args");
+	expect_compile_fail("rand(1)", 1, 1, "rand 1 arg");
+	expect_compile_fail("randn(1)", 1, 1, "randn 1 arg");
+	expect_compile_fail("std()", 2, 1, "std 0 args");
+	expect_compile_fail("std(5)", 2, 1, "std 1 scalar arg");
+	expect_compile_fail("std(A, 1)", 2, 1, "std multi-arg vector");
+	expect_compile_fail("median()", 2, 1, "median 0 args");
+	expect_compile_fail("median(5)", 2, 1, "median 1 scalar arg");
+	expect_compile_fail("median(A, 1)", 2, 1, "median multi-arg vector");
+	expect_compile_fail("perc(A)", 2, 1, "perc 1 arg");
+	expect_compile_fail("perc(5, 50)", 2, 1, "perc scalar first arg");
+	expect_compile_fail("perc(A, A)", 2, 1, "perc vector second arg");
+	expect_compile_fail("perc(A, 50, 60)", 2, 1, "perc 3 args");
+}
+
 int main(void) {
 	test_primitives();
 	test_precedence_and_ops();
@@ -1272,6 +2042,12 @@ int main(void) {
 	test_error_paths();
 	test_eval_width_invariance();
 	test_vector_ifelse_width_invariance();
+	test_tier1_scalar_verbs();
+	test_tier1_h2c_c2h();
+	test_tier1_ztop_ptoz();
+	test_tier1_prng();
+	test_tier1_reductions();
+	test_tier1_var_compat_and_errors();
 
 	printf("calc_selftest: %d checks, %d failures\n", g_checks, g_fails);
 	return g_fails ? 1 : 0;
