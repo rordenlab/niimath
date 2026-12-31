@@ -5376,13 +5376,19 @@ def exercise_calc(exe: str, tmp: Path, help_text: str) -> None:
     assert_array_close(read_float32_nifti(out_ign)[:4], [4.0, 4.0, 5.0, math.nan], "--calc -ignore_nan")
     assert_array_close(read_float32_nifti(out_ign_zero)[:4], [4.0, 4.0, 5.0, 0.0], "--calc -ignore_nan -zero")
 
-    # -zero and -illegal_value on divide-by-zero
+    # -zero, -nan (overriding -zero), and -illegal_value on divide-by-zero
     out_div_zero = tmp / "calc_div_zero.nii"
+    out_div_nan = tmp / "calc_div_nan.nii"
     out_div_ill = tmp / "calc_div_ill.nii"
     require_success(
         run_niimath(exe, ["--calc", "-zero", "-expression", "A[1] / A[0]", "-gz", "0",
                           str(a0), str(a1), str(out_div_zero)]),
         "--calc -zero div0",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-zero", "-nan", "-expression", "A[1] / A[0]", "-gz", "0",
+                          str(a0), str(a1), str(out_div_nan)]),
+        "--calc -zero -nan div0",
     )
     require_success(
         run_niimath(exe, ["--calc", "-illegal_value", "-7.5", "-expression", "A[1] / A[0]", "-gz", "0",
@@ -5393,6 +5399,11 @@ def exercise_calc(exe: str, tmp: Path, help_text: str) -> None:
         read_float32_nifti(out_div_zero),
         [0.0 if x == 0.0 else y / x for x, y in zip(a0_vals, a1_vals)],
         "--calc -zero div0",
+    )
+    assert_array_close(
+        read_float32_nifti(out_div_nan),
+        [math.nan if x == 0.0 else y / x for x, y in zip(a0_vals, a1_vals)],
+        "--calc -zero -nan div0",
     )
     assert_array_close(
         read_float32_nifti(out_div_ill),
@@ -5566,6 +5577,19 @@ def exercise_calc(exe: str, tmp: Path, help_text: str) -> None:
     sb_vals = read_float32_nifti(out_psb)
     if set(sb_vals) - {0.0, 1.0}:
         raise AssertionError("pipeline -s/-calc/-bin output is not binary")
+
+    # Pipeline -calc must NOT consume fslmaths's existing -nan op ("replace NaNs with 0"):
+    # division by zero produces NaN in -calc, then the outer -nan op replaces NaNs with 0.0.
+    out_p_fslnan = tmp / "calc_pipe_fslnan.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-calc", "A[1] / A[0]", "-in", str(a1), "-nan", "-gz", "0", str(out_p_fslnan)]),
+        "pipeline -calc followed by fslmaths -nan",
+    )
+    assert_array_close(
+        read_float32_nifti(out_p_fslnan),
+        [0.0 if x == 0.0 else y / x for x, y in zip(a0_vals, a1_vals)],
+        "pipeline -calc + fslmaths -nan",
+    )
 
     # Missing-output-filename rejection (subopt_as_output)
     for missing_args, what in (
