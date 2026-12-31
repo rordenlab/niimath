@@ -31,8 +31,8 @@ mkdir ${APP_DIR}
 # artifact and is not what gets notarized. This rule used to be stated only as a note about
 # -bandpass/bw.c; that op was retired and the note went with it, so it is restated here in
 # general form. release_smoke.py's copyleft check is the backstop, not the rule.
-DFLAGS="-DHAVE_ZLIB -DFSLSTYLE -DPIGZ -DREJECT_COMPLEX -DNII2MESH -DHAVE_64BITS -DHAVE_FORMATS -DHAVE_TENSOR -DHAVE_DTIFIT -DHAVE_QC -DHAVE_CONFORM -DHAVE_BMP -DHAVE_ALLINEATE -DHAVE_ROMEO -DHAVE_MEDIC"
-SRCS="niimath.c MarchingCubes.c meshify.c quadric.c base64.c radixsort.c fdr.c bwlabel.c core.c tensor.c dtifit.c qc.c core32.c core64.c conform.c unifize.c filter.c bmp.c spng.c nifti_io.c medic.c"
+DFLAGS="-DHAVE_ZLIB -DFSLSTYLE -DPIGZ -DREJECT_COMPLEX -DNII2MESH -DHAVE_64BITS -DHAVE_FORMATS -DHAVE_TENSOR -DHAVE_DTIFIT -DHAVE_QC -DHAVE_CONFORM -DHAVE_BMP -DHAVE_ALLINEATE -DHAVE_ROMEO -DHAVE_MEDIC -DHAVE_CALC"
+SRCS="niimath.c MarchingCubes.c meshify.c quadric.c base64.c radixsort.c fdr.c bwlabel.c core.c tensor.c dtifit.c qc.c core32.c core64.c conform.c unifize.c filter.c bmp.c spng.c nifti_io.c medic.c calc.c"
 AL_SRCS="allineate.c powell_newuoa.c coreg_fast.c reface.c"
 build_arch() {
     local target="$1" minver="$2" output="$3"
@@ -50,8 +50,11 @@ build_arch() {
     # it must not join the whole-program fast-math source line (see src/romeo.c for the measured
     # consequence -- weight bins move and regions shift by 2*pi).
     gcc -O3 -fno-fast-math -ffp-contract=off ${arch_dflags} -c romeo.c -target "$target" -mmacosx-version-min="$minver" -o "romeo_$target.o"
-    gcc -sectcreate TEXT info_plist Info.plist -O3 -ffast-math -fno-finite-math-only ${arch_dflags} ${arch_srcs} ${AL_SRCS} "romeo_$target.o" -lm -lz -target "$target" -mmacosx-version-min="$minver" -o "$output"
-    rm -f "romeo_$target.o"
+    # calc_expr.c is also compiled SEPARATELY, strict-FP, for this architecture: expression
+    # evaluation requires exact IEEE-754 NaN/Inf, division-by-zero, and comparison semantics.
+    gcc -O3 -fno-fast-math -ffp-contract=off ${arch_dflags} -c calc_expr.c -target "$target" -mmacosx-version-min="$minver" -o "calc_expr_$target.o"
+    gcc -sectcreate TEXT info_plist Info.plist -O3 -ffast-math -fno-finite-math-only ${arch_dflags} ${arch_srcs} ${AL_SRCS} "romeo_$target.o" "calc_expr_$target.o" -lm -lz -target "$target" -mmacosx-version-min="$minver" -o "$output"
+    rm -f "romeo_$target.o" "calc_expr_$target.o"
     strip "./$output"
 }
 
