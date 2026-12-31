@@ -3277,6 +3277,199 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
     }
 }
 
+static int infer_vector_len(const calc_ctx_t *ctx, size_t width,
+                            const uint8_t *mask, const calc_node_t *n,
+                            size_t *out_len, int depth);
+
+/* Side-effect-free constant/chunk-uniform scalar inference for range bounds
+ * inside unevaluated vector if/else branches. */
+static int infer_const_scalar(const calc_ctx_t *ctx, size_t width,
+                              const uint8_t *mask, const calc_node_t *n,
+                              double *out_val, int depth) {
+    double a = 0.0, b = 0.0;
+    size_t vlen = 0;
+
+    if (!n || depth > CALC_MAX_PARSE_DEPTH) return 0;
+
+    switch (n->kind) {
+        case NODE_REAL:
+            if (!calc_expr_isfinite(n->real_val)) return 0;
+            *out_val = n->real_val;
+            return 1;
+
+        case NODE_IDENT: {
+            const double *src;
+            size_t i;
+            int found = 0;
+            double v0 = 0.0;
+            if (!n->sym_is_scalar || n->sym_slot < 0 ||
+                n->sym_slot >= ctx->prog->n_scalar_syms) {
+                return 0;
+            }
+            src = &ctx->scalar_slots[(size_t)n->sym_slot * ctx->max_width];
+            for (i = 0; i < width; i++) {
+                if (mask && !mask[i]) continue;
+                if (!calc_expr_isfinite(src[i])) return 0;
+                if (!found) {
+                    v0 = src[i];
+                    found = 1;
+                } else if (src[i] != v0) {
+                    return 0;
+                }
+            }
+            if (!found) return 0;
+            *out_val = v0;
+            return 1;
+        }
+
+        case NODE_LEN:
+            if (!infer_vector_len(ctx, width, mask, n->child[0], &vlen, depth + 1)) {
+                return 0;
+            }
+            *out_val = (double)vlen;
+            return 1;
+
+        case NODE_NEG:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = -a;
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_POS:
+            return infer_const_scalar(ctx, width, mask, n->child[0], out_val, depth + 1);
+
+        case NODE_ABS:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = fabs(a);
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_FLOOR:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = floor(a);
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_CEIL:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = ceil(a);
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_ROUND:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = round(a);
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_ADD:
+        case NODE_SUB:
+        case NODE_MUL:
+        case NODE_DIV:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1) ||
+                !infer_const_scalar(ctx, width, mask, n->child[1], &b, depth + 1)) {
+                return 0;
+            }
+            if (n->kind == NODE_ADD) *out_val = a + b;
+            else if (n->kind == NODE_SUB) *out_val = a - b;
+            else if (n->kind == NODE_MUL) *out_val = a * b;
+            else {
+                if (b == 0.0) return 0;
+                *out_val = a / b;
+            }
+            return calc_expr_isfinite(*out_val);
+
+        default:
+            return 0;
+    }
+}
+
+/* Side-effect-free vector length inference used when a vector if/else chunk
+ * executes neither branch (e.g., all-false omitted-else or all-NaN condition),
+ * preserving eval_width invariance. */
+static int infer_vector_len(const calc_ctx_t *ctx, size_t width,
+                            const uint8_t *mask, const calc_node_t *n,
+                            size_t *out_len, int depth) {
+    if (!n || depth > CALC_MAX_PARSE_DEPTH) return 0;
+
+    switch (n->kind) {
+        case NODE_VEC:
+            *out_len = n->n_items;
+            return 1;
+
+        case NODE_IDENT:
+            if (!n->sym_is_scalar && n->sym_slot >= 0 &&
+                n->sym_slot < ctx->prog->n_vector_syms &&
+                ctx->vec_slots[n->sym_slot].initialized) {
+                *out_len = ctx->vec_slots[n->sym_slot].len;
+                return 1;
+            }
+            return 0;
+
+        case NODE_GEN:
+        case NODE_ASSIGN:
+            return infer_vector_len(ctx, width, mask, n->child[0], out_len, depth + 1);
+
+        case NODE_EXPRLIST: {
+            const calc_node_t *last;
+            if (n->n_items == 0) return 0;
+            last = n->items[n->n_items - 1];
+            if (last->kind == NODE_IDENT && !last->sym_is_scalar && n->n_items > 1) {
+                size_t k = n->n_items - 1;
+                while (k > 0) {
+                    const calc_node_t *prev = n->items[--k];
+                    if (prev->kind == NODE_ASSIGN && !prev->sym_is_scalar &&
+                        prev->sym_slot == last->sym_slot) {
+                        return infer_vector_len(ctx, width, mask, prev->child[0],
+                                                out_len, depth + 1);
+                    }
+                }
+            }
+            return infer_vector_len(ctx, width, mask, last, out_len, depth + 1);
+        }
+
+        case NODE_LET: {
+            const calc_node_t *body = n->child[0];
+            if (body && body->kind == NODE_IDENT && !body->sym_is_scalar &&
+                n->n_bindings > 0) {
+                size_t k = n->n_bindings;
+                while (k > 0) {
+                    const calc_let_bind_t *b = &n->bindings[--k];
+                    if (!b->sym_is_scalar && b->sym_slot == body->sym_slot) {
+                        return infer_vector_len(ctx, width, mask, b->expr,
+                                                out_len, depth + 1);
+                    }
+                }
+            }
+            return infer_vector_len(ctx, width, mask, body, out_len, depth + 1);
+        }
+
+        case NODE_IFELSE:
+            if (infer_vector_len(ctx, width, mask, n->child[1], out_len, depth + 1)) {
+                return 1;
+            }
+            if (n->n_fixed > 2) {
+                return infer_vector_len(ctx, width, mask, n->child[2], out_len, depth + 1);
+            }
+            return 0;
+
+        case NODE_RANGE: {
+            double lo = 0.0, hi = 0.0, r0, r1, dlen;
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &lo, depth + 1) ||
+                !infer_const_scalar(ctx, width, mask, n->child[1], &hi, depth + 1)) {
+                return 0;
+            }
+            r0 = floor(lo + 0.5);
+            r1 = floor(hi + 0.5);
+            if (!(n->flags & CALC_RANGE_EXACT_LOWER)) r0 += 1.0;
+            if (!(n->flags & CALC_RANGE_EXACT_UPPER)) r1 -= 1.0;
+            dlen = r1 - r0 + 1.0;
+            if (dlen < 0.0) dlen = 0.0;
+            if (dlen > (double)CALC_MAX_VEC_LEN) return 0;
+            *out_len = (size_t)dlen;
+            return 1;
+        }
+
+        default:
+            return 0;
+    }
+}
+
 static int eval_vector(calc_ctx_t *ctx, size_t width,
                        const uint8_t *mask, const calc_node_t *n,
                        calc_vec_val_t *out) {
@@ -3571,9 +3764,17 @@ static int eval_vector(calc_ctx_t *ctx, size_t width,
                 goto ifelse_v_cleanup;
             }
 
-            if (has_then_val) rlen = v_then.len;
-            else if (has_else_val) rlen = v_else.len;
-            else rlen = 0;
+            if (has_then_val) {
+                rlen = v_then.len;
+            } else if (has_else_val) {
+                rlen = v_else.len;
+            } else {
+                rlen = 0;
+                if (!infer_vector_len(ctx, width, mask, n->child[1], &rlen, 0) &&
+                    has_else) {
+                    (void)infer_vector_len(ctx, width, mask, n->child[2], &rlen, 0);
+                }
+            }
 
             for (k = 0; k < rlen; k++) {
                 double *elem = ctx_buf_acquire(ctx);
