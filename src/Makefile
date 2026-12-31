@@ -438,7 +438,7 @@ endif
 # Skipped cleanly when CALC=0 so `CALC=0 make test` succeeds.
 calc-test: $(CALCOBJS)
 ifneq ($(CALCFLAGS),)
-	@$(CNAME) -O2 -std=gnu99 -I. $(CALC_STRICT_FP) -o calc_selftest ../test/calc_selftest.c calc_expr.o -lm && ./calc_selftest && rm -f calc_selftest
+	@$(CNAME) -std=gnu99 $(CFLAGS) -I. $(CALC_STRICT_FP) -o calc_selftest ../test/calc_selftest.c calc_expr.o -lm && ./calc_selftest && rm -f calc_selftest
 endif
 
 clean:
