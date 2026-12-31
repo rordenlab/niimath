@@ -1148,6 +1148,116 @@ static void test_eval_width_invariance(void) {
 	calc_program_free(prog);
 }
 
+/* ------------------------------------------------------------------------- */
+/* 13. Vector if / ?: eval_width invariance when a chunk runs neither branch */
+/* ------------------------------------------------------------------------- */
+static void check_chunked_widths(const char *expr, const double *const *inputs,
+                                 int n_inputs, size_t nvox,
+                                 const calc_eval_opts_t *opts_in,
+                                 const double *want, const char *label) {
+	static const size_t widths[] = {1, 2, 4};
+	char err[CALC_ERR_BUF_SIZE];
+	calc_eval_opts_t opts;
+	if (opts_in) {
+		opts = *opts_in;
+	} else {
+		calc_eval_opts_init(&opts);
+	}
+	calc_program_t *prog = calc_compile(expr, n_inputs, 1, err, sizeof(err));
+	check_cond(prog != NULL, label, err);
+	if (!prog) return;
+
+	double *got = (double *)malloc(nvox * sizeof(double));
+	if (!got) {
+		check_cond(0, label, "OOM");
+		calc_program_free(prog);
+		return;
+	}
+
+	for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+		size_t w = widths[wi];
+		calc_ctx_t *ctx = calc_ctx_create(prog, w, &opts);
+		check_cond(ctx != NULL, label, "ctx create failed");
+		if (!ctx) continue;
+		int ok = 1;
+		for (size_t off = 0; off < nvox; off += w) {
+			size_t n = (off + w <= nvox) ? w : (nvox - off);
+			const double *ptrs[4];
+			for (int k = 0; k < n_inputs; k++) ptrs[k] = inputs[k] + off;
+			calc_status_t st = calc_eval_chunk(ctx, n, ptrs, got + off,
+			                                   NULL, 0, err, sizeof(err));
+			if (st != CALC_OK) {
+				char sub[192];
+				snprintf(sub, sizeof(sub), "%s (width=%zu, off=%zu)", label, w, off);
+				check_cond(0, sub, err);
+				ok = 0;
+				break;
+			}
+		}
+		if (ok) {
+			for (size_t i = 0; i < nvox; i++) {
+				char sub[192];
+				snprintf(sub, sizeof(sub), "%s (width=%zu)[%zu]", label, w, i);
+				check_near(got[i], want[i], 0.0, sub);
+			}
+		}
+		calc_ctx_free(ctx);
+	}
+	free(got);
+	calc_program_free(prog);
+}
+
+static void test_vector_ifelse_width_invariance(void) {
+	double nanv = calc_expr_nan();
+	calc_eval_opts_t opts_ill;
+	calc_eval_opts_init(&opts_ill);
+	opts_ill.illegal_value = -5.0;
+
+	/* Case A: omitted-else vector `if` where leading chunk(s) are all-false */
+	double f0[4] = {0.0, 0.0, 1.0, 1.0};
+	double f1[4] = {3.0, 4.0, 5.0, 6.0};
+	const double *in_f[2] = {f0, f1};
+	double w_noelse[4] = {0.0, 0.0, 11.0, 11.0};
+	check_chunked_widths("V = if (A[0] > 0) [5, 6]; V[0] + V[1]",
+	                     in_f, 2, 4, NULL, w_noelse, "vec if no-else literal");
+
+	double w_range[4] = {20.0, 20.0, 21.0, 21.0};
+	check_chunked_widths("V = if (A[0] > 0) [0:len(A)); len(V) * 10 + V[0] + V[1]",
+	                     in_f, 2, 4, NULL, w_range, "vec if no-else range");
+
+	double w_noside[4] = {700.0, 700.0, 9911.0, 9911.0};
+	check_chunked_widths("c = 7; V = if (A[0] > 0) { c = 99; [5, 6]; }; c * 100 + V[0] + V[1]",
+	                     in_f, 2, 4, NULL, w_noside, "vec if no-else no side-effect");
+
+	/* Case B: vector `?:` / `if-else` where leading chunk(s) have all-NaN condition */
+	double n0[4] = {nanv, nanv, 2.0, -3.0};
+	double n1[4] = {10.0, 20.0, 30.0, 40.0};
+	const double *in_n[2] = {n0, n1};
+
+	double w_tern_nan[4] = {nanv, nanv, 32.0, 0.0};
+	check_chunked_widths("V = (A[0] > 0) ? [A[0], A[1]] : [0, 0]; V[0] + V[1]",
+	                     in_n, 2, 4, NULL, w_tern_nan, "vec ?: all-NaN cond (-nan)");
+
+	double w_if_nan[4] = {nanv, nanv, 32.0, 3.0};
+	check_chunked_widths("V = if (A[0] > 0) [A[0], A[1]] else [1, 2]; V[0] + V[1]",
+	                     in_n, 2, 4, NULL, w_if_nan, "vec if-else all-NaN cond (-nan)");
+
+	double w_len[4] = {2.0, 2.0, 2.0, 2.0};
+	check_chunked_widths("V = (A[0] > 0) ? [A[0], A[1]] : [0, 0]; len(V)",
+	                     in_n, 2, 4, NULL, w_len, "vec ?: all-NaN cond len(V)");
+
+	double w_tern_ill[4] = {-10.0, -10.0, 32.0, 0.0};
+	check_chunked_widths("V = (A[0] > 0) ? [A[0], A[1]] : [0, 0]; V[0] + V[1]",
+	                     in_n, 2, 4, &opts_ill, w_tern_ill, "vec ?: all-NaN cond (-illegal_value)");
+	check_chunked_widths("V = (A[0] > 0) ? [A[0], A[1]] : [0, 0]; sum(V)",
+	                     in_n, 2, 4, &opts_ill, w_tern_ill, "vec ?: all-NaN cond sum (-illegal_value)");
+
+	double w_if_noside[4] = {690.0, 690.0, 132.0, 200.0};
+	check_chunked_widths("c = 7; V = if (A[0] > 0) { c = 1; [A[0], A[1]]; } "
+	                     "else { c = 2; [0, 0]; }; c * 100 + V[0] + V[1]",
+	                     in_n, 2, 4, &opts_ill, w_if_noside, "vec if-else all-NaN no side-effect");
+}
+
 int main(void) {
 	test_primitives();
 	test_precedence_and_ops();
@@ -1161,6 +1271,7 @@ int main(void) {
 	test_preprocess_expfile();
 	test_error_paths();
 	test_eval_width_invariance();
+	test_vector_ifelse_width_invariance();
 
 	printf("calc_selftest: %d checks, %d failures\n", g_checks, g_fails);
 	return g_fails ? 1 : 0;

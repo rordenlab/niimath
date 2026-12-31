@@ -5492,13 +5492,26 @@ def exercise_calc(exe: str, tmp: Path, help_text: str) -> None:
         raise AssertionError("--calc -noclobber failed to protect existing output file")
 
     # --- 10. stdin/stdout '-' piping ---
-    pipe_res = subprocess.run(
-        [exe, "--calc", "-expression", "A[0] + 5", "-gz", "0", "-", "-"],
-        input=a0.read_bytes(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    # Pre-populate an anonymous pipe before spawning niimath: nifti_io.c's stdin_has_data()
+    # uses zero-timeout poll()/PeekNamedPipe(), so subprocess.run(..., input=...) can race the
+    # child on loaded runners or Windows. Keep w_fd open until exit (nifti_image_read reads the
+    # exact header+payload byte count and never waits for EOF).
+    raw_in = a0.read_bytes()
+    r_fd, w_fd = os.pipe()
+    try:
+        written = 0
+        while written < len(raw_in):
+            written += os.write(w_fd, raw_in[written:])
+        pipe_res = subprocess.run(
+            [exe, "--calc", "-expression", "A[0] + 5", "-gz", "0", "-", "-"],
+            stdin=r_fd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
     if pipe_res.returncode != 0:
         raise AssertionError("--calc stdin/stdout pipe failed: %s" % pipe_res.stderr.decode("utf-8", "replace"))
     pipe_hdr = parse_header(pipe_res.stdout)
