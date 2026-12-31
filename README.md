@@ -815,7 +815,7 @@ Built-in scalar functions include `sqrt`, `abs`, `exp`, `log`, `sin`, `cos`, `ta
 | `-copy_header`, `-nocopy_header` | Copy full metadata from the first input or copy geometry only. |
 | `-debug`, `-quiet`, `-verbose` | Print the parsed AST or control status messages. |
 
-Pipeline mode also provides `-calc <expr>` inside a normal command chain. The current working image becomes `A[0]`. Add extra inputs with `-in <file>`. Optional `-ignore_nan`, `-propagate_nan`, `-zero`, `-nan`, and `-illegal_value <val>` flags follow `<expr>`.
+Pipeline mode also provides `-calc <expr>` inside a normal command chain. The current working image becomes `A[0]`. Add extra inputs with `-in <file>`. Optional `-ignore_nan`, `-propagate_nan`, `-zero`, and `-illegal_value <val>` flags follow `<expr>`. Pipeline `-nan` remains the `fslmaths` NaN-to-zero operation.
 
 ```
 niimath --calc -e 'A[1] > 0 ? (A[0] - A[1]) / A[1] : 0' a.nii.gz b.nii.gz ratio.nii.gz
