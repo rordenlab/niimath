@@ -91,6 +91,22 @@ if(${BUILD_FLAVOR} STREQUAL "all")
                 COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
         endif()
     endif()
+    # minccalc-style expression math (--calc, -calc). Clean-room BSD-2-Clause C99 expression
+    # engine (calc_expr.c) + NIfTI/CLI driver (calc.c). calc_expr.c MUST be compiled strict-FP:
+    # the whole program is built -ffast-math below, and expression evaluation requires exact
+    # IEEE-754 NaN/Inf, division-by-zero, signed-zero, and comparison semantics. Per-source FP
+    # options survive IPO/LTO because the flag is applied at compile time, before any link pass.
+    option(ENABLE_CALC "Enable minccalc-style expression math (--calc / -calc)" ON)
+    if(ENABLE_CALC)
+        set(NIIMATH_HAVE_CALC TRUE)
+        set(ADDITIONAL_SRCS ${ADDITIONAL_SRCS} calc.c calc_expr.c)
+        if(MSVC)
+            set_source_files_properties(calc_expr.c PROPERTIES COMPILE_OPTIONS "/fp:precise")
+        else()
+            set_source_files_properties(calc_expr.c PROPERTIES
+                COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+        endif()
+    endif()
     # MEDIC multi-echo distortion correction (--medic, -unwarp). Requires ROMEO: medic.c calls
     # romeo_unwrap_frame()/romeo_robustmask(). Ordinary FP -- unlike romeo.c nothing here is
     # reassociation-sensitive, so no per-source flags.
@@ -331,6 +347,9 @@ set(NIIMATH_SRCS
     ${BMP_SRCS}
 )
 add_executable(niimath ${NIIMATH_SRCS})
+if(NIIMATH_HAVE_CALC)
+    target_compile_definitions(niimath PRIVATE HAVE_CALC)
+endif()
 
 if(USE_OPENMP AND NOT MSVC AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     target_link_libraries(niimath OpenMP::OpenMP_C)
@@ -444,7 +463,7 @@ endif()
 # dispatch and rejection, not arithmetic). These are registered ONLY when their feature is on,
 # so they cannot drift out of sync with the build inventory the way a separate list would.
 # Nothing in CI invokes ctest yet -- run it by hand with `ctest --output-on-failure`.
-if(ENABLE_SKULLSTRIP)
+if(ENABLE_SKULLSTRIP OR (NIIMATH_HAVE_CALC AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../test/calc_selftest.c"))
     enable_testing()
     # MSVC has no separate libm; everywhere else the self-tests need it just as niimath does.
     if(MSVC)
@@ -452,6 +471,20 @@ if(ENABLE_SKULLSTRIP)
     else()
         set(SELFTEST_MATH_LIB m)
     endif()
+endif()
+if(NIIMATH_HAVE_CALC AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../test/calc_selftest.c")
+    add_executable(calc_selftest
+        ${CMAKE_CURRENT_SOURCE_DIR}/../test/calc_selftest.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/calc_expr.c)
+    target_include_directories(calc_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(calc_selftest PRIVATE HAVE_CALC)
+    if(MSVC)
+        target_compile_options(calc_selftest PRIVATE /fp:precise)
+    else()
+        target_compile_options(calc_selftest PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    target_link_libraries(calc_selftest PRIVATE ${SELFTEST_MATH_LIB})
+    add_test(NAME calc_selftest COMMAND calc_selftest)
 endif()
 if(ENABLE_SKULLSTRIP)
     add_executable(skullstrip_selftest

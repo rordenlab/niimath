@@ -5169,6 +5169,871 @@ def exercise_dtifit_small_eigenvalues(exe: str, tmp: Path, help_text: str) -> No
     print("  --dtifit: eigenvalues below 1e-4 kept, small negative eigenvalue clamped")
 
 
+def exercise_calc(exe: str, tmp: Path, help_text: str) -> None:
+    """Exercise minccalc-style expression math (--calc standalone and -calc pipeline op)."""
+    line_sub = _help_line(help_text, "--calc")
+    line_op = _help_line(help_text, "-calc")
+    if (not line_sub and not line_op) or "NOT in this build" in line_sub or "NOT in this build" in line_op:
+        disabled_in = tmp / "calc_disabled_in.nii"
+        disabled_out = tmp / "calc_disabled_out.nii"
+        write_float32_nifti(disabled_in, (4, 4, 4), [1.0] * 64)
+        res_sub = run_niimath(exe, ["--calc", "-expression", "A[0]", str(disabled_in), str(disabled_out)])
+        if res_sub.returncode == 0 or disabled_out.exists():
+            raise AssertionError("--calc must fail in a build without HAVE_CALC")
+        res_op = run_niimath(exe, [str(disabled_in), "-calc", "A[0]", str(disabled_out)])
+        if res_op.returncode == 0 or disabled_out.exists():
+            raise AssertionError("-calc must fail in a build without HAVE_CALC")
+        print("  --calc/-calc: not built (CALC=0) - rejection checked")
+        return
+
+    dims = (4, 4, 4)
+    nvox = _prod(dims)
+
+    def assert_array_close(got, want, label: str, tol: float = 1e-5) -> None:
+        if len(got) != len(want):
+            raise AssertionError("%s: length %d != expected %d" % (label, len(got), len(want)))
+        for idx, (g, w) in enumerate(zip(got, want)):
+            if math.isnan(w):
+                if not math.isnan(g):
+                    raise AssertionError("%s[%d]: expected NaN, saw %g" % (label, idx, g))
+            elif math.isinf(w):
+                if g != w:
+                    raise AssertionError("%s[%d]: expected %g, saw %g" % (label, idx, w, g))
+            else:
+                if math.isnan(g) or abs(g - w) > tol * max(1.0, abs(w)):
+                    raise AssertionError("%s[%d]: expected %.9g, saw %.9g" % (label, idx, w, g))
+
+    def read_float64_nifti(path: Path):
+        blob = path.read_bytes()
+        hdr = parse_header(blob)
+        if hdr["datatype"] != 64 or hdr["bitpix"] != 64:
+            raise AssertionError("%s: expected DT_FLOAT64 (64/64), got %d/%d"
+                                 % (path, hdr["datatype"], hdr["bitpix"]))
+        return list(struct.unpack_from("<%dd" % hdr["nvox"], blob, hdr["vox_offset"]))
+
+    # --- 1. Standalone --calc usage/help ---
+    for help_args in (["--calc"], ["--calc", "--help"]):
+        hres = run_niimath(exe, help_args)
+        require_success(hres, " ".join(help_args))
+        hl = (hres.stdout + hres.stderr).lower()
+        if "expression" not in hl or "-seed" not in hl:
+            raise AssertionError("%s usage missing expression or -seed help" % " ".join(help_args))
+
+    # --- 2. Base 3D fixtures ---
+    a0_vals = [float((i % 7) - 2) for i in range(nvox)]
+    a1_vals = [float((i % 5) + 1) for i in range(nvox)]
+    a2_vals = [float(((i * 3) % 11) - 4) for i in range(nvox)]
+    a0 = tmp / "calc_a0.nii"
+    a1 = tmp / "calc_a1.nii"
+    a2 = tmp / "calc_a2.nii"
+    write_float32_nifti(a0, dims, a0_vals)
+    write_float32_nifti(a1, dims, a1_vals)
+    write_float32_nifti(a2, dims, a2_vals)
+
+    # Single-input arithmetic + leading '-' in -expression / -e
+    out_s1 = tmp / "calc_s1.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-expression", "2 * A[0] + 1", "-gz", "0", str(a0), str(out_s1)]),
+        "--calc single-input",
+    )
+    assert_array_close(read_float32_nifti(out_s1), [2.0 * v + 1.0 for v in a0_vals], "--calc single-input")
+
+    out_neg = tmp / "calc_neg.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-expression", "-A[0]", "-gz", "0", str(a0), str(out_neg)]),
+        "--calc leading-dash expression",
+    )
+    assert_array_close(read_float32_nifti(out_neg), [-v for v in a0_vals], "--calc -A[0]")
+
+    # Multi-input: arithmetic, avg(A), imax(A), and -p thread-count invariance
+    out_m1 = tmp / "calc_m1.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-e", "A[0] * 2 + A[1] - A[2]", "-gz", "0",
+                          str(a0), str(a1), str(a2), str(out_m1)]),
+        "--calc multi-input arith",
+    )
+    assert_array_close(
+        read_float32_nifti(out_m1),
+        [x * 2.0 + y - z for x, y, z in zip(a0_vals, a1_vals, a2_vals)],
+        "--calc multi-input arith",
+    )
+
+    out_avg_p1 = tmp / "calc_avg_p1.nii"
+    out_avg_p4 = tmp / "calc_avg_p4.nii"
+    for p, dst in (("1", out_avg_p1), ("4", out_avg_p4)):
+        require_success(
+            run_niimath(exe, ["--calc", "-p", p, "-expression", "avg(A)", "-gz", "0",
+                              str(a0), str(a1), str(a2), str(dst)]),
+            "--calc avg(A) -p %s" % p,
+        )
+    if out_avg_p1.read_bytes() != out_avg_p4.read_bytes():
+        raise AssertionError("--calc avg(A) differed between -p 1 and -p 4")
+    assert_array_close(
+        read_float32_nifti(out_avg_p1),
+        [(x + y + z) / 3.0 for x, y, z in zip(a0_vals, a1_vals, a2_vals)],
+        "--calc avg(A)",
+    )
+
+    out_imax = tmp / "calc_imax.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-expression", "imax(A)", "-gz", "0",
+                          str(a0), str(a1), str(a2), str(out_imax)]),
+        "--calc imax(A)",
+    )
+    want_imax = []
+    for triple in zip(a0_vals, a1_vals, a2_vals):
+        best_i = 0
+        for j in (1, 2):
+            if triple[j] > triple[best_i]:
+                best_i = j
+        want_imax.append(float(best_i))
+    assert_array_close(read_float32_nifti(out_imax), want_imax, "--calc imax(A)")
+
+    # --- 3. -expfile with '#' comments (shebang, leading, indented) ---
+    expfile = tmp / "calc_script.calc"
+    expfile.write_text(
+        "#!/usr/bin/env niimath --calc -expfile\n"
+        "# leading comment\n"
+        "  \t# indented comment\n"
+        "ratio = A[0] / A[1];\n"
+        "ratio + 10;\n",
+        encoding="utf-8",
+    )
+    out_ef = tmp / "calc_expfile.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-expfile", str(expfile), "-gz", "0",
+                          str(a0), str(a1), str(out_ef)]),
+        "--calc -expfile",
+    )
+    assert_array_close(
+        read_float32_nifti(out_ef),
+        [x / y + 10.0 for x, y in zip(a0_vals, a1_vals)],
+        "--calc -expfile",
+    )
+
+    # --- 4. -filelist ---
+    filelist = tmp / "calc_files.txt"
+    filelist.write_text("%s\n%s\n%s\n" % (str(a0), str(a1), str(a2)), encoding="utf-8")
+    out_fl = tmp / "calc_filelist.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-filelist", str(filelist), "-expression", "sum(A)",
+                          "-gz", "0", str(out_fl)]),
+        "--calc -filelist",
+    )
+    assert_array_close(
+        read_float32_nifti(out_fl),
+        [x + y + z for x, y, z in zip(a0_vals, a1_vals, a2_vals)],
+        "--calc -filelist",
+    )
+
+    # --- 5. -outfile multi-output (NaN-aware mean + sample stdev) & NaN/illegal modes ---
+    n0_vals = list(a0_vals)
+    n1_vals = list(a1_vals)
+    n2_vals = list(a2_vals)
+    # Voxel 0: 3 valid (2, 4, 6); Voxel 1: 2 valid (2, NaN, 6); Voxel 2: 1 valid (NaN, 5, NaN); Voxel 3: all NaN
+    n0_vals[0], n1_vals[0], n2_vals[0] = 2.0, 4.0, 6.0
+    n0_vals[1], n1_vals[1], n2_vals[1] = 2.0, math.nan, 6.0
+    n0_vals[2], n1_vals[2], n2_vals[2] = math.nan, 5.0, math.nan
+    n0_vals[3], n1_vals[3], n2_vals[3] = math.nan, math.nan, math.nan
+    n0 = tmp / "calc_n0.nii"
+    n1 = tmp / "calc_n1.nii"
+    n2 = tmp / "calc_n2.nii"
+    write_float32_nifti(n0, dims, n0_vals)
+    write_float32_nifti(n1, dims, n1_vals)
+    write_float32_nifti(n2, dims, n2_vals)
+
+    sd_expr = (
+        "s0 = s1 = s2 = 0; "
+        "for { i in [0:len(A)) } { "
+        "  v = A[i]; "
+        "  if (!isnan(v)) { s0 = s0 + 1; s1 = s1 + v; s2 = s2 + v * v; }; "
+        "}; "
+        "stdev = (s0 > 1) ? sqrt((s2 - s1 * s1 / s0) / (s0 - 1)) : (s0 > 0) ? 0 : NaN; "
+        "mean = (s0 > 0) ? s1 / s0 : NaN;"
+    )
+    out_mean = tmp / "calc_mean.nii"
+    out_sd = tmp / "calc_sd.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-expression", sd_expr,
+                          "-outfile", "mean", str(out_mean),
+                          "-outfile", "stdev", str(out_sd),
+                          "-gz", "0", str(n0), str(n1), str(n2)]),
+        "--calc -outfile mean+stdev",
+    )
+    got_mean = read_float32_nifti(out_mean)
+    got_sd = read_float32_nifti(out_sd)
+    assert_array_close(got_mean[:4], [4.0, 4.0, 5.0, math.nan], "--calc -outfile mean")
+    assert_array_close(got_sd[:4], [2.0, math.sqrt(8.0), 0.0, math.nan], "--calc -outfile stdev")
+
+    # -propagate_nan vs -ignore_nan on avg(A)
+    out_prop = tmp / "calc_prop.nii"
+    out_ign = tmp / "calc_ign.nii"
+    out_ign_zero = tmp / "calc_ign_zero.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-propagate_nan", "-expression", "avg(A)", "-gz", "0",
+                          str(n0), str(n1), str(n2), str(out_prop)]),
+        "--calc -propagate_nan",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-ignore_nan", "-expression", "avg(A)", "-gz", "0",
+                          str(n0), str(n1), str(n2), str(out_ign)]),
+        "--calc -ignore_nan",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-ignore_nan", "-zero", "-expression", "avg(A)", "-gz", "0",
+                          str(n0), str(n1), str(n2), str(out_ign_zero)]),
+        "--calc -ignore_nan -zero",
+    )
+    assert_array_close(read_float32_nifti(out_prop)[:4], [4.0, math.nan, math.nan, math.nan], "--calc -propagate_nan")
+    assert_array_close(read_float32_nifti(out_ign)[:4], [4.0, 4.0, 5.0, math.nan], "--calc -ignore_nan")
+    assert_array_close(read_float32_nifti(out_ign_zero)[:4], [4.0, 4.0, 5.0, 0.0], "--calc -ignore_nan -zero")
+
+    # -zero, -nan (overriding -zero), and -illegal_value on divide-by-zero
+    out_div_zero = tmp / "calc_div_zero.nii"
+    out_div_nan = tmp / "calc_div_nan.nii"
+    out_div_ill = tmp / "calc_div_ill.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-zero", "-expression", "A[1] / A[0]", "-gz", "0",
+                          str(a0), str(a1), str(out_div_zero)]),
+        "--calc -zero div0",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-zero", "-nan", "-expression", "A[1] / A[0]", "-gz", "0",
+                          str(a0), str(a1), str(out_div_nan)]),
+        "--calc -zero -nan div0",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-illegal_value", "-7.5", "-expression", "A[1] / A[0]", "-gz", "0",
+                          str(a0), str(a1), str(out_div_ill)]),
+        "--calc -illegal_value div0",
+    )
+    assert_array_close(
+        read_float32_nifti(out_div_zero),
+        [0.0 if x == 0.0 else y / x for x, y in zip(a0_vals, a1_vals)],
+        "--calc -zero div0",
+    )
+    assert_array_close(
+        read_float32_nifti(out_div_nan),
+        [math.nan if x == 0.0 else y / x for x, y in zip(a0_vals, a1_vals)],
+        "--calc -zero -nan div0",
+    )
+    assert_array_close(
+        read_float32_nifti(out_div_ill),
+        [-7.5 if x == 0.0 else y / x for x, y in zip(a0_vals, a1_vals)],
+        "--calc -illegal_value div0",
+    )
+
+    # --- 6. -check_dimensions failure on shifted affine + -nocheck_dimensions pass ---
+    a1_shift = tmp / "calc_a1_shifted.nii"
+    write_float32_nifti(a1_shift, dims, a1_vals, offset=(2.0, 0.0, 0.0))
+    out_shift = tmp / "calc_shift_out.nii"
+    shift_fail = run_niimath(exe, ["--calc", "-expression", "A[0] + A[1]", "-gz", "0",
+                                   str(a0), str(a1_shift), str(out_shift)])
+    if shift_fail.returncode == 0:
+        raise AssertionError("--calc -check_dimensions must reject a 2 mm shifted input")
+    require_success(
+        run_niimath(exe, ["--calc", "-nocheck_dimensions", "-expression", "A[0] + A[1]", "-gz", "0",
+                          str(a0), str(a1_shift), str(out_shift)]),
+        "--calc -nocheck_dimensions",
+    )
+    assert_array_close(
+        read_float32_nifti(out_shift),
+        [x + y for x, y in zip(a0_vals, a1_vals)],
+        "--calc -nocheck_dimensions",
+    )
+
+    # --- 7. -dt double & -odt short ---
+    out_f64 = tmp / "calc_f64.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-dt", "double",
+                          "-expression", "1000000000 + A[0] * 0.25 - 1000000000",
+                          "-gz", "0", str(a0), str(out_f64)]),
+        "--calc -dt double",
+    )
+    blob64 = out_f64.read_bytes()
+    hdr64 = parse_header(blob64)
+    if hdr64["datatype"] != 64 or hdr64["bitpix"] != 64:
+        raise AssertionError("--calc -dt double expected DT_FLOAT64 (64/64), got %d/%d"
+                             % (hdr64["datatype"], hdr64["bitpix"]))
+    vals64 = list(struct.unpack_from("<%dd" % nvox, blob64, hdr64["vox_offset"]))
+    assert_array_close(vals64, [v * 0.25 for v in a0_vals], "--calc -dt double", tol=1e-12)
+
+    out_s16 = tmp / "calc_s16.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-expression", "A[0] * 10", "-odt", "short",
+                          "-gz", "0", str(a1), str(out_s16)]),
+        "--calc -odt short",
+    )
+    blob16 = out_s16.read_bytes()
+    hdr16 = parse_header(blob16)
+    if hdr16["datatype"] != 4 or hdr16["bitpix"] != 16:
+        raise AssertionError("--calc -odt short expected DT_INT16 (4/16), got %d/%d"
+                             % (hdr16["datatype"], hdr16["bitpix"]))
+    vals16 = list(struct.unpack_from("<%dh" % nvox, blob16, hdr16["vox_offset"]))
+    want16 = [int(round(v * 10.0)) for v in a1_vals]
+    if vals16 != want16:
+        raise AssertionError("--calc -odt short voxel values mismatch")
+
+    # --- 8. 3D mask broadcast onto 4D image ---
+    nt = 3
+    img4d_vals = [float((t + 1) * 10 + (i % 7)) for t in range(nt) for i in range(nvox)]
+    mask3d_vals = [1.0 if (i % 2 == 0) else 0.0 for i in range(nvox)]
+    img4d = tmp / "calc_4d.nii"
+    mask3d = tmp / "calc_mask3d.nii"
+    out_4d = tmp / "calc_4d_out.nii"
+    write_float32_nifti(img4d, dims, img4d_vals, nt=nt)
+    write_float32_nifti(mask3d, dims, mask3d_vals)
+    require_success(
+        run_niimath(exe, ["--calc", "-expression", "A[1] > 0 ? A[0] * 2 : 0", "-gz", "0",
+                          str(img4d), str(mask3d), str(out_4d)]),
+        "--calc 3D mask broadcast on 4D",
+    )
+    hdr4d = parse_header(out_4d.read_bytes())
+    if hdr4d["dim0"] != 4 or hdr4d["nvox"] != nvox * nt:
+        raise AssertionError("--calc 4D broadcast wrong dims: %s" % (hdr4d,))
+    want_4d = [img4d_vals[t * nvox + i] * 2.0 if mask3d_vals[i] > 0 else 0.0
+               for t in range(nt) for i in range(nvox)]
+    assert_array_close(read_float32_nifti(out_4d), want_4d, "--calc 3D->4D broadcast")
+
+    # --- 9. -noclobber refusal ---
+    noclob = tmp / "calc_noclob.nii"
+    noclob.write_bytes(b"KEEP_ME")
+    nc_res = run_niimath(exe, ["--calc", "-noclobber", "-expression", "A[0]", "-gz", "0",
+                               str(a0), str(noclob)])
+    if nc_res.returncode == 0 or noclob.read_bytes() != b"KEEP_ME":
+        raise AssertionError("--calc -noclobber failed to protect existing output file")
+
+    # --- 10. stdin/stdout '-' piping ---
+    # Pre-populate an anonymous pipe before spawning niimath: nifti_io.c's stdin_has_data()
+    # uses zero-timeout poll()/PeekNamedPipe(), so subprocess.run(..., input=...) can race the
+    # child on loaded runners or Windows. Keep w_fd open until exit (nifti_image_read reads the
+    # exact header+payload byte count and never waits for EOF).
+    raw_in = a0.read_bytes()
+    r_fd, w_fd = os.pipe()
+    try:
+        written = 0
+        while written < len(raw_in):
+            written += os.write(w_fd, raw_in[written:])
+        pipe_res = subprocess.run(
+            [exe, "--calc", "-expression", "A[0] + 5", "-gz", "0", "-", "-"],
+            stdin=r_fd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+    if pipe_res.returncode != 0:
+        raise AssertionError("--calc stdin/stdout pipe failed: %s" % pipe_res.stderr.decode("utf-8", "replace"))
+    pipe_hdr = parse_header(pipe_res.stdout)
+    if pipe_hdr["datatype"] != 16 or pipe_hdr["nvox"] != nvox:
+        raise AssertionError("--calc stdout header invalid: %s" % (pipe_hdr,))
+    pipe_vals = list(struct.unpack_from("<%df" % nvox, pipe_res.stdout, pipe_hdr["vox_offset"]))
+    assert_array_close(pipe_vals, [v + 5.0 for v in a0_vals], "--calc stdin/stdout pipe")
+
+    # --- 11. Standalone error exits ---
+    bad_dims = tmp / "calc_bad_dims.nii"
+    write_float32_nifti(bad_dims, (4, 4, 3), [1.0] * 48)
+    for bad_args, what in (
+        (["--calc", "-expression", "A[0] +", str(a0), str(tmp / "calc_err1.nii")], "syntax error"),
+        (["--calc", "-nocheck_dimensions", "-expression", "A[0] + A[1]",
+          str(a0), str(bad_dims), str(tmp / "calc_err2.nii")], "mismatched spatial dims"),
+        (["--calc", "-expression", "x = A[0]", "-outfile", "missing", str(tmp / "calc_err3.nii"),
+          str(a0)], "bad -outfile symbol"),
+        (["--calc", "-expression", "x = A[0]", "-outfile", "A", str(tmp / "calc_err4.nii"),
+          str(a0)], "vector -outfile symbol"),
+    ):
+        if run_niimath(exe, bad_args).returncode == 0:
+            raise AssertionError("--calc should reject %s" % what)
+
+    # --- 12. Pipeline -calc op ---
+    out_p1 = tmp / "calc_pipe1.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-calc", "A[0] * 3 + 2", "-gz", "0", str(out_p1)]),
+        "pipeline -calc single-input",
+    )
+    assert_array_close(read_float32_nifti(out_p1), [v * 3.0 + 2.0 for v in a0_vals], "pipeline -calc single")
+
+    out_pneg = tmp / "calc_pipe_neg.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-calc", "-A[0]", "-gz", "0", str(out_pneg)]),
+        "pipeline -calc leading-dash expr",
+    )
+    assert_array_close(read_float32_nifti(out_pneg), [-v for v in a0_vals], "pipeline -calc -A[0]")
+
+    out_pin = tmp / "calc_pipe_in.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-calc", "A[0] + 10 * A[1] + 100 * A[2]",
+                          "-in", str(a1), "-in", str(a2), "-gz", "0", str(out_pin)]),
+        "pipeline -calc -in extra operands",
+    )
+    assert_array_close(
+        read_float32_nifti(out_pin),
+        [x + 10.0 * y + 100.0 * z for x, y, z in zip(a0_vals, a1_vals, a2_vals)],
+        "pipeline -calc -in",
+    )
+
+    out_pnan = tmp / "calc_pipe_nan.nii"
+    require_success(
+        run_niimath(exe, [str(n0), "-calc", "avg(A)", "-in", str(n1), "-in", str(n2),
+                          "-ignore_nan", "-zero", "-gz", "0", str(out_pnan)]),
+        "pipeline -calc -ignore_nan -zero",
+    )
+    assert_array_close(read_float32_nifti(out_pnan)[:4], [4.0, 4.0, 5.0, 0.0], "pipeline -calc -ignore_nan -zero")
+
+    # Chaining -calc with other pipeline ops (-add, -s, -bin)
+    out_pchain = tmp / "calc_pipe_chain.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-add", "10", "-calc", "A[0] * 2", "-sub", "1", "-gz", "0", str(out_pchain)]),
+        "pipeline -calc arithmetic chain",
+    )
+    assert_array_close(
+        read_float32_nifti(out_pchain),
+        [(v + 10.0) * 2.0 - 1.0 for v in a0_vals],
+        "pipeline -calc chain",
+    )
+
+    out_psb = tmp / "calc_pipe_s_bin.nii"
+    require_success(
+        run_niimath(exe, [str(a1), "-s", "1", "-calc", "A[0] > 2.5 ? 1 : 0", "-bin", "-gz", "0", str(out_psb)]),
+        "pipeline -s -> -calc -> -bin",
+    )
+    sb_vals = read_float32_nifti(out_psb)
+    if set(sb_vals) - {0.0, 1.0}:
+        raise AssertionError("pipeline -s/-calc/-bin output is not binary")
+
+    # Pipeline -calc must NOT consume fslmaths's existing -nan op ("replace NaNs with 0"):
+    # division by zero produces NaN in -calc, then the outer -nan op replaces NaNs with 0.0.
+    out_p_fslnan = tmp / "calc_pipe_fslnan.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-calc", "A[1] / A[0]", "-in", str(a1), "-nan", "-gz", "0", str(out_p_fslnan)]),
+        "pipeline -calc followed by fslmaths -nan",
+    )
+    assert_array_close(
+        read_float32_nifti(out_p_fslnan),
+        [0.0 if x == 0.0 else y / x for x, y in zip(a0_vals, a1_vals)],
+        "pipeline -calc + fslmaths -nan",
+    )
+
+    # Missing-output-filename rejection (subopt_as_output)
+    for missing_args, what in (
+        ([str(a0), "-calc", "A[0]", "-zero"], "-zero in output position"),
+        ([str(a0), "-calc", "A[0]", "-ignore_nan"], "-ignore_nan in output position"),
+        ([str(a0), "-calc", "A[0]"], "missing output after -calc expr"),
+    ):
+        mres = subprocess.run(
+            [exe] + missing_args,
+            cwd=str(tmp),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if mres.returncode == 0:
+            raise AssertionError("pipeline -calc must reject %s" % what)
+    for stray in ("-zero", "-zero.nii", "-zero.nii.gz", "-ignore_nan", "-ignore_nan.nii", "-ignore_nan.nii.gz"):
+        if (tmp / stray).exists():
+            raise AssertionError("pipeline -calc wrote stray file %s for missing output name" % stray)
+
+    # --- 13. Tier 1 niimath verbs: cross-check against native niimath ops ---
+    # 13a. CT Hounsfield <-> Cormack (h2c / c2h)
+    ct_pattern = [-1500.0, -1000.0, -500.0, -100.0, -50.0, 0.0, 50.0, 100.0, 250.0, 1000.0, 2000.0]
+    ct_vals = [ct_pattern[i % len(ct_pattern)] for i in range(nvox)]
+    ct_in = tmp / "calc_ct_in.nii"
+    write_float32_nifti(ct_in, dims, ct_vals)
+
+    ref_h2c = tmp / "calc_ref_h2c.nii"
+    calc_h2c = tmp / "calc_out_h2c.nii"
+    require_success(run_niimath(exe, [str(ct_in), "-h2c", "-gz", "0", str(ref_h2c)]), "native -h2c")
+    require_success(
+        run_niimath(exe, ["--calc", "-e", "h2c(A[0])", "-gz", "0", str(ct_in), str(calc_h2c)]),
+        "--calc h2c(A[0])",
+    )
+    got_h2c = read_float32_nifti(calc_h2c)
+    assert_array_close(got_h2c, read_float32_nifti(ref_h2c), "--calc h2c vs native -h2c")
+    assert_array_close(
+        [got_h2c[0], got_h2c[1], got_h2c[5], got_h2c[7], got_h2c[9]],
+        [0.0, 0.0, 1900.0, 2900.0, 3800.0],
+        "--calc h2c spot values",
+    )
+
+    ref_c2h = tmp / "calc_ref_c2h.nii"
+    calc_rt = tmp / "calc_out_c2h_rt.nii"
+    # Use -dt double for native -c2h so float32 -freciprocal-math on (boost/10)*9 (~1.2e-4)
+    # does not drift from strict-FP double c2h(h2c(A[0])).
+    require_success(
+        run_niimath(exe, ["-dt", "double", str(calc_h2c), "-c2h", "-gz", "0", str(ref_c2h)]),
+        "native -dt double -c2h",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-e", "c2h(h2c(A[0]))", "-gz", "0", str(ct_in), str(calc_rt)]),
+        "--calc c2h(h2c(A[0]))",
+    )
+    got_rt = read_float32_nifti(calc_rt)
+    assert_array_close(got_rt, read_float32_nifti(ref_c2h), "--calc c2h(h2c) vs native -dt double -c2h")
+    assert_array_close(got_rt, [max(v, -1000.0) for v in ct_vals], "--calc c2h(h2c) round-trip")
+
+    # 13b. Normal tail transforms ztop/ztopc/ptoz/ptozc vs native -dt double
+    z_pattern = [-9.0, -8.2924, -6.0, -1.96, -1.0, 0.0, 1.0, 1.96, 6.0, 8.2924, 9.0]
+    z_vals = [z_pattern[i % len(z_pattern)] for i in range(nvox)]
+    z_in = tmp / "calc_z_in.nii"
+    write_float32_nifti(z_in, dims, z_vals)
+
+    ref_ztop = tmp / "calc_ref_ztop.nii"
+    calc_ztop = tmp / "calc_out_ztop.nii"
+    require_success(
+        run_niimath(exe, ["-dt", "double", str(z_in), "-ztop", "-gz", "0", str(ref_ztop), "-odt", "double"]),
+        "native -dt double -ztop",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-dt", "double", "-e", "ztop(A[0])", "-gz", "0", str(z_in), str(calc_ztop)]),
+        "--calc -dt double ztop(A[0])",
+    )
+    got_ztop = read_float64_nifti(calc_ztop)
+    assert_array_close(got_ztop, read_float64_nifti(ref_ztop), "--calc ztop vs -dt double -ztop", tol=1e-10)
+
+    ref_ztopc = tmp / "calc_ref_ztopc.nii"
+    calc_ztopc = tmp / "calc_out_ztopc.nii"
+    require_success(
+        run_niimath(exe, ["-dt", "double", str(z_in), "-ztopc", "-gz", "0", str(ref_ztopc), "-odt", "double"]),
+        "native -dt double -ztopc",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-dt", "double", "-e", "ztopc(A[0])", "-gz", "0", str(z_in), str(calc_ztopc)]),
+        "--calc -dt double ztopc(A[0])",
+    )
+    got_ztopc = read_float64_nifti(calc_ztopc)
+    assert_array_close(got_ztopc, read_float64_nifti(ref_ztopc), "--calc ztopc vs -dt double -ztopc", tol=1e-10)
+    if not (got_ztop[10] == 0.0 and got_ztopc[10] > 0.0):
+        raise AssertionError("ztop(9.0) should be 0.0 and ztopc(9.0) > 0.0")
+
+    p_pattern = [-0.1, 0.0, 1e-6, 0.001, 0.025, 0.25, 0.5, 0.75, 0.975, 0.999, 1.0, 1.1]
+    p_vals = [p_pattern[i % len(p_pattern)] for i in range(nvox)]
+    p_in = tmp / "calc_p_in.nii"
+    write_float32_nifti(p_in, dims, p_vals)
+
+    ref_ptoz = tmp / "calc_ref_ptoz.nii"
+    calc_ptoz = tmp / "calc_out_ptoz.nii"
+    require_success(
+        run_niimath(exe, ["-dt", "double", str(p_in), "-ptoz", "-gz", "0", str(ref_ptoz), "-odt", "double"]),
+        "native -dt double -ptoz",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-dt", "double", "-e", "ptoz(A[0])", "-gz", "0", str(p_in), str(calc_ptoz)]),
+        "--calc -dt double ptoz(A[0])",
+    )
+    assert_array_close(
+        read_float64_nifti(calc_ptoz),
+        read_float64_nifti(ref_ptoz),
+        "--calc ptoz vs -dt double -ptoz",
+        tol=1e-10,
+    )
+
+    pc_pattern = [0.0, 1e-6, 0.025, 0.5, 0.975, 1.0]
+    pc_vals = [pc_pattern[i % len(pc_pattern)] for i in range(nvox)]
+    pc_in = tmp / "calc_pc_in.nii"
+    write_float32_nifti(pc_in, dims, pc_vals)
+    ref_ptozc = tmp / "calc_ref_ptozc.nii"
+    calc_ptozc = tmp / "calc_out_ptozc.nii"
+    require_success(
+        run_niimath(exe, ["-dt", "double", str(pc_in), "-ptozc", "-gz", "0", str(ref_ptozc), "-odt", "double"]),
+        "native -dt double -ptozc",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-dt", "double", "-e", "ptozc(A[0])", "-gz", "0", str(pc_in), str(calc_ptozc)]),
+        "--calc -dt double ptozc(A[0])",
+    )
+    assert_array_close(
+        read_float64_nifti(calc_ptozc),
+        read_float64_nifti(ref_ptozc),
+        "--calc ptozc vs -dt double -ptozc",
+        tol=1e-10,
+    )
+    calc_ptozc_oob = tmp / "calc_out_ptozc_oob.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-illegal_value", "-99", "-e", "ptozc(A[0])", "-gz", "0",
+                          str(p_in), str(calc_ptozc_oob)]),
+        "--calc ptozc out-of-range",
+    )
+    got_ptozc_oob = read_float32_nifti(calc_ptozc_oob)
+    assert_array_close(
+        [got_ptozc_oob[0], got_ptozc_oob[1], got_ptozc_oob[10], got_ptozc_oob[11]],
+        [-99.0, 13.0, -13.0, -99.0],
+        "--calc ptozc OOB & endpoints",
+    )
+
+    # 13c. Scalar arithmetic, thresholding, masking, trunc, rem, nan, nanm vs native niimath
+    s_pattern = [-7.9, -2.5, -0.5, 0.0, 0.5, 2.5, 3.8, 7.9]
+    m_pattern = [-2.0, 0.0, 1.0, 3.8]
+    d_pattern = [3.8, 2.5, -3.8, 3.8]
+    s_vals = [s_pattern[i % len(s_pattern)] for i in range(nvox)]
+    m_vals = [m_pattern[i % len(m_pattern)] for i in range(nvox)]
+    d_vals = [d_pattern[i % len(d_pattern)] for i in range(nvox)]
+    s_in = tmp / "calc_s_in.nii"
+    m_in = tmp / "calc_m_in.nii"
+    d_in = tmp / "calc_d_in.nii"
+    write_float32_nifti(s_in, dims, s_vals)
+    write_float32_nifti(m_in, dims, m_vals)
+    write_float32_nifti(d_in, dims, d_vals)
+
+    for tag, native_ops, calc_expr, inputs in (
+        ("recip", ["-recip"], "recip(A[0])", [s_in]),
+        ("sqr", ["-sqr"], "sqr(A[0])", [s_in]),
+        ("trunc", ["-trunc"], "trunc(A[0])", [s_in]),
+        ("thr", ["-thr", "1.5"], "thr(A[0], 1.5)", [s_in]),
+        ("uthr", ["-uthr", "1.5"], "uthr(A[0], 1.5)", [s_in]),
+        ("bin", ["-bin"], "bin(A[0])", [s_in]),
+        ("binv", ["-binv"], "binv(A[0])", [s_in]),
+        ("mas", ["-mas", str(m_in)], "mas(A[0], A[1])", [s_in, m_in]),
+        ("rem_img", ["-rem", str(d_in)], "rem(A[0], A[1])", [s_in, d_in]),
+        ("rem_int", ["-rem", "3"], "rem(A[0], 3)", [s_in]),
+        ("nan", ["-nan"], "nan(A[0])", [n0]),
+        ("nanm", ["-nanm"], "nanm(A[0])", [n0]),
+    ):
+        ref_p = tmp / ("calc_ref_%s.nii" % tag)
+        got_p = tmp / ("calc_got_%s.nii" % tag)
+        require_success(
+            run_niimath(exe, [str(inputs[0])] + native_ops + ["-gz", "0", str(ref_p)]),
+            "native %s" % tag,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-e", calc_expr, "-gz", "0"] + [str(p) for p in inputs] + [str(got_p)]),
+            "--calc %s" % tag,
+        )
+        assert_array_close(
+            read_float32_nifti(got_p),
+            read_float32_nifti(ref_p),
+            "--calc %s vs native" % tag,
+        )
+
+    # Verify nan() / nanm() preserve +/-Inf while scrubbing/marking NaN
+    inf_vals = [math.nan, math.inf, -math.inf, 0.0, -3.5, 4.25] + [1.0] * (nvox - 6)
+    inf_in = tmp / "calc_inf_in.nii"
+    write_float32_nifti(inf_in, dims, inf_vals)
+    out_nan_inf = tmp / "calc_nan_inf.nii"
+    out_nanm_inf = tmp / "calc_nanm_inf.nii"
+    require_success(
+        run_niimath(exe, ["--calc", "-e", "nan(A[0])", "-gz", "0", str(inf_in), str(out_nan_inf)]),
+        "--calc nan() +/-inf",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-e", "nanm(A[0])", "-gz", "0", str(inf_in), str(out_nanm_inf)]),
+        "--calc nanm() +/-inf",
+    )
+    assert_array_close(read_float32_nifti(out_nan_inf)[:6], [0.0, math.inf, -math.inf, 0.0, -3.5, 4.25], "--calc nan() +/-inf")
+    assert_array_close(read_float32_nifti(out_nanm_inf)[:6], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "--calc nanm() +/-inf")
+
+    # --- 14. Tier 1 vector reductions: std(A), median(A), perc(A, p) ---
+    r0_vals = [float((i * 5) % 13 + 1) for i in range(nvox)]
+    r1_vals = [float((i * 7) % 11 + 2) for i in range(nvox)]
+    r2_vals = [float((i * 3) % 17 - 3) for i in range(nvox)]
+    r3_vals = [float((i * 11) % 9 + 4) for i in range(nvox)]
+    # Voxel 0: 4 finite unsorted [10, 2, 8, 4]; Voxel 1: 3 valid [10, NaN, 2, 6];
+    # Voxel 2: 1 valid [NaN, 5, NaN, NaN]; Voxel 3: 0 valid [NaN, NaN, NaN, NaN].
+    r0_vals[0], r1_vals[0], r2_vals[0], r3_vals[0] = 10.0, 2.0, 8.0, 4.0
+    r0_vals[1], r1_vals[1], r2_vals[1], r3_vals[1] = 10.0, math.nan, 2.0, 6.0
+    r0_vals[2], r1_vals[2], r2_vals[2], r3_vals[2] = math.nan, 5.0, math.nan, math.nan
+    r0_vals[3], r1_vals[3], r2_vals[3], r3_vals[3] = math.nan, math.nan, math.nan, math.nan
+    r_paths = []
+    for idx, vals in enumerate((r0_vals, r1_vals, r2_vals, r3_vals)):
+        rp = tmp / ("calc_red_%d.nii" % idx)
+        write_float32_nifti(rp, dims, vals)
+        r_paths.append(str(rp))
+
+    for expr, tag, want_prop, want_ign, want_ign_zero in (
+        ("std(A)", "std",
+         [math.sqrt(40.0 / 3.0), math.nan, math.nan, math.nan],
+         [math.sqrt(40.0 / 3.0), 4.0, math.nan, math.nan],
+         [math.sqrt(40.0 / 3.0), 4.0, 0.0, 0.0]),
+        ("median(A)", "median",
+         [6.0, math.nan, math.nan, math.nan],
+         [6.0, 6.0, 5.0, math.nan],
+         [6.0, 6.0, 5.0, 0.0]),
+        ("perc(A, 50)", "perc50",
+         [6.0, math.nan, math.nan, math.nan],
+         [6.0, 6.0, 5.0, math.nan],
+         [6.0, 6.0, 5.0, 0.0]),
+        ("perc(A, 25)", "perc25",
+         [3.5, math.nan, math.nan, math.nan],
+         [3.5, 4.0, 5.0, math.nan],
+         [3.5, 4.0, 5.0, 0.0]),
+    ):
+        o_prop = tmp / ("calc_red_%s_prop.nii" % tag)
+        o_ign = tmp / ("calc_red_%s_ign.nii" % tag)
+        o_ign0 = tmp / ("calc_red_%s_ign0.nii" % tag)
+        require_success(
+            run_niimath(exe, ["--calc", "-propagate_nan", "-e", expr, "-gz", "0"] + r_paths + [str(o_prop)]),
+            "--calc -propagate_nan %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-ignore_nan", "-e", expr, "-gz", "0"] + r_paths + [str(o_ign)]),
+            "--calc -ignore_nan %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-ignore_nan", "-zero", "-e", expr, "-gz", "0"] + r_paths + [str(o_ign0)]),
+            "--calc -ignore_nan -zero %s" % expr,
+        )
+        assert_array_close(read_float32_nifti(o_prop)[:4], want_prop, "--calc %s -propagate_nan" % tag)
+        assert_array_close(read_float32_nifti(o_ign)[:4], want_ign, "--calc %s -ignore_nan" % tag)
+        assert_array_close(read_float32_nifti(o_ign0)[:4], want_ign_zero, "--calc %s -ignore_nan -zero" % tag)
+
+    # Multi-arg sugar std(A[0], ...) / median(A[0], ...) matches vector form
+    for sugar_expr, vec_path, tag in (
+        ("std(A[0], A[1], A[2], A[3])", tmp / "calc_red_std_ign.nii", "std sugar"),
+        ("median(A[0], A[1], A[2], A[3])", tmp / "calc_red_median_ign.nii", "median sugar"),
+    ):
+        o_sug = tmp / ("calc_red_%s.nii" % tag.replace(" ", "_"))
+        require_success(
+            run_niimath(exe, ["--calc", "-ignore_nan", "-e", sugar_expr, "-gz", "0"] + r_paths + [str(o_sug)]),
+            "--calc %s" % tag,
+        )
+        assert_array_close(read_float32_nifti(o_sug), read_float32_nifti(vec_path), "--calc %s" % tag)
+
+    # --- 15. Tier 1 deterministic PRNG: -seed with rand() & randn() ---
+    for fn_name in ("rand", "randn"):
+        expr = "%s()" % fn_name
+        o_p1 = tmp / ("calc_%s_s42_p1.nii" % fn_name)
+        o_p4 = tmp / ("calc_%s_s42_p4.nii" % fn_name)
+        o_w7 = tmp / ("calc_%s_s42_w7.nii" % fn_name)
+        o_w256 = tmp / ("calc_%s_s42_w256.nii" % fn_name)
+        o_dd = tmp / ("calc_%s_s42_dd.nii" % fn_name)
+        o_s43 = tmp / ("calc_%s_s43.nii" % fn_name)
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", "42", "-p", "1", "-e", expr, "-gz", "0", str(a0), str(o_p1)]),
+            "--calc -seed 42 -p 1 %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", "42", "-p", "4", "-e", expr, "-gz", "0", str(a0), str(o_p4)]),
+            "--calc -seed 42 -p 4 %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", "42", "-eval_width", "7", "-e", expr, "-gz", "0", str(a0), str(o_w7)]),
+            "--calc -seed 42 -eval_width 7 %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", "42", "-eval_width", "256", "-e", expr, "-gz", "0", str(a0), str(o_w256)]),
+            "--calc -seed 42 -eval_width 256 %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "--seed", "42", "-e", expr, "-gz", "0", str(a0), str(o_dd)]),
+            "--calc --seed 42 %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", "43", "-e", expr, "-gz", "0", str(a0), str(o_s43)]),
+            "--calc -seed 43 %s" % expr,
+        )
+        b_p1 = o_p1.read_bytes()
+        if b_p1 != o_p4.read_bytes():
+            raise AssertionError("--calc -seed 42 %s differed between -p 1 and -p 4" % expr)
+        if b_p1 != o_w7.read_bytes() or b_p1 != o_w256.read_bytes():
+            raise AssertionError("--calc -seed 42 %s differed between -eval_width 7 and 256" % expr)
+        if b_p1 != o_dd.read_bytes():
+            raise AssertionError("--calc --seed 42 %s differed from -seed 42" % expr)
+        if b_p1 == o_s43.read_bytes():
+            raise AssertionError("--calc -seed 42 and -seed 43 produced identical %s output" % expr)
+
+        vals = read_float32_nifti(o_p1)
+        if any(not math.isfinite(v) for v in vals):
+            raise AssertionError("--calc %s produced non-finite values" % expr)
+        if len(set(vals)) <= nvox // 2:
+            raise AssertionError("--calc %s produced degenerate constant/repeated values" % expr)
+        if fn_name == "rand":
+            if any(v < 0.0 or v >= 1.0 for v in vals):
+                raise AssertionError("--calc rand() produced value outside [0, 1)")
+        else:
+            if not (min(vals) < 0.0 and max(vals) > 0.0):
+                raise AssertionError("--calc randn() did not produce both negative and positive values")
+
+        # 4D volumes must get distinct noise per timepoint and remain eval_width-invariant
+        o_4d = tmp / ("calc_%s_4d.nii" % fn_name)
+        o_4d_w7 = tmp / ("calc_%s_4d_w7.nii" % fn_name)
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", "42", "-e", expr, "-gz", "0", str(img4d), str(o_4d)]),
+            "--calc 4D %s" % expr,
+        )
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", "42", "-eval_width", "7", "-e", expr, "-gz", "0", str(img4d), str(o_4d_w7)]),
+            "--calc 4D -eval_width 7 %s" % expr,
+        )
+        if o_4d.read_bytes() != o_4d_w7.read_bytes():
+            raise AssertionError("--calc 4D %s differed with -eval_width 7" % expr)
+        v4d = read_float32_nifti(o_4d)
+        t0, t1, t2 = v4d[:nvox], v4d[nvox : 2 * nvox], v4d[2 * nvox : 3 * nvox]
+        if t0 == t1 or t1 == t2 or t0 == t2:
+            raise AssertionError("--calc 4D %s repeated identical noise across timepoints" % expr)
+
+    # Boundary valid seeds (0, fractional (0,1), UINT64_MAX) and rejected invalid seeds
+    for good_seed in ("0", "0.5", "18446744073709551615"):
+        o_gs = tmp / ("calc_good_seed_%s.nii" % good_seed.replace(".", "_"))
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", good_seed, "-e", "rand()", "-gz", "0", str(a0), str(o_gs)]),
+            "--calc -seed %s" % good_seed,
+        )
+    for bad_seed in ("-1", "notanumber", "0x10", "1e20", "nan"):
+        if run_niimath(exe, ["--calc", "-seed", bad_seed, "-e", "rand()", "-gz", "0",
+                             str(a0), str(tmp / "calc_bad_seed.nii")]).returncode == 0:
+            raise AssertionError("--calc should reject invalid -seed %r" % bad_seed)
+
+    # --- 16. Pipeline -seed with -calc & non-stealing before -rand ---
+    out_prn_42a = tmp / "calc_pipe_randn_42a.nii"
+    out_prn_42b = tmp / "calc_pipe_randn_42b.nii"
+    out_prn_42p4 = tmp / "calc_pipe_randn_42p4.nii"
+    out_prn_43 = tmp / "calc_pipe_randn_43.nii"
+    out_srn_42 = tmp / "calc_standalone_randn_42.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-p", "1", "-seed", "42", "-calc", "A[0] + randn()", "-gz", "0", str(out_prn_42a)]),
+        "pipeline -seed 42 -calc randn (run 1)",
+    )
+    require_success(
+        run_niimath(exe, [str(a0), "-p", "1", "-seed", "42", "-calc", "A[0] + randn()", "-gz", "0", str(out_prn_42b)]),
+        "pipeline -seed 42 -calc randn (run 2)",
+    )
+    require_success(
+        run_niimath(exe, [str(a0), "-p", "4", "-seed", "42", "-calc", "A[0] + randn()", "-gz", "0", str(out_prn_42p4)]),
+        "pipeline -p 4 -seed 42 -calc randn",
+    )
+    require_success(
+        run_niimath(exe, [str(a0), "-seed", "43", "-calc", "A[0] + randn()", "-gz", "0", str(out_prn_43)]),
+        "pipeline -seed 43 -calc randn",
+    )
+    require_success(
+        run_niimath(exe, ["--calc", "-seed", "42", "-e", "A[0] + randn()", "-gz", "0", str(a0), str(out_srn_42)]),
+        "standalone --calc -seed 42 A[0] + randn()",
+    )
+    if out_prn_42a.read_bytes() != out_prn_42b.read_bytes():
+        raise AssertionError("pipeline -seed 42 -calc randn() was not deterministic")
+    if out_prn_42a.read_bytes() != out_prn_42p4.read_bytes():
+        raise AssertionError("pipeline -seed 42 -calc randn() differed between -p 1 and -p 4")
+    if out_prn_42a.read_bytes() == out_prn_43.read_bytes():
+        raise AssertionError("pipeline -seed 42 and -seed 43 produced identical -calc randn() output")
+    if read_float32_nifti(out_prn_42a) != read_float32_nifti(out_srn_42):
+        raise AssertionError("pipeline -seed 42 -calc randn() disagreed with standalone --calc -seed 42")
+
+    # Verify -calc does NOT steal a following -seed from native -rand
+    out_nosteal = tmp / "calc_nosteal_rand42.nii"
+    out_ref_rand42 = tmp / "calc_ref_rand42.nii"
+    out_nosteal_99 = tmp / "calc_nosteal_rand99.nii"
+    require_success(
+        run_niimath(exe, [str(a0), "-calc", "A[0] + 1", "-seed", "42", "-rand", "-gz", "0", str(out_nosteal)]),
+        "pipeline -calc then -seed 42 -rand",
+    )
+    require_success(
+        run_niimath(exe, [str(a0), "-add", "1", "-seed", "42", "-rand", "-gz", "0", str(out_ref_rand42)]),
+        "pipeline -add 1 then -seed 42 -rand",
+    )
+    require_success(
+        run_niimath(exe, [str(a0), "-calc", "A[0] + 1", "-seed", "99", "-rand", "-gz", "0", str(out_nosteal_99)]),
+        "pipeline -calc then -seed 99 -rand",
+    )
+    if read_float32_nifti(out_nosteal) != read_float32_nifti(out_ref_rand42):
+        raise AssertionError("pipeline -calc stole -seed 42 from following -rand")
+    if read_float32_nifti(out_nosteal) == read_float32_nifti(out_nosteal_99):
+        raise AssertionError("pipeline -seed after -calc did not affect following -rand")
+
+    print("  --calc/-calc: standalone, -expfile, -filelist, -outfile, NaN/illegal modes, -dt/-odt, 4D broadcast, -noclobber, pipes, pipeline -calc, Tier 1 verbs & -seed OK")
+
+
 def _help_line(help_text: str, tag: str) -> str:
     """The help line for one operation, so a caller can tell "absent" from "present but
     disabled" -- a platform-gated feature prints a '... NOT in this build' line rather than
@@ -5440,6 +6305,7 @@ def main() -> int:
         exercise_openmp_scratch_ops(exe, tmp)
         exercise_kernel_nan_neighbors(exe, tmp)
         exercise_mesh_report(exe, tmp, help_text)
+        exercise_calc(exe, tmp, help_text)
 
         # THE LOAD-BEARING COPYLEFT CHECK, and it runs for EVERY BSD-branded binary, not just
         # a packaged one -- it used to be gated on --expect-bsd, which meant only the wheel

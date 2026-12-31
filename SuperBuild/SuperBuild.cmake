@@ -81,6 +81,7 @@ if(ENABLE_REFILL AND (EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten" OR N
   message(FATAL_ERROR "ENABLE_REFILL=ON requires a native BUILD_FLAVOR=all build (not WebAssembly).")
 endif()
 option(ENABLE_ROMEO "Enable ROMEO phase unwrapping (-romeo)" ON)
+option(ENABLE_CALC "Enable minccalc-style expression math (--calc / -calc)" ON)
 option(ENABLE_ALLINEATE "Enable allineate affine registration" ON)
 option(ENABLE_QWARP "Enable -qwarp nonlinear (deformable) registration" OFF)
 if(ENABLE_QWARP AND NOT ENABLE_ALLINEATE)
@@ -154,6 +155,7 @@ ExternalProject_Add(src
         -DENABLE_SKULLSTRIP:BOOL=${ENABLE_SKULLSTRIP}
         -DENABLE_REFILL:BOOL=${ENABLE_REFILL}
         -DENABLE_ROMEO:BOOL=${ENABLE_ROMEO}
+        -DENABLE_CALC:BOOL=${ENABLE_CALC}
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION:BOOL=${CMAKE_INTERPROCEDURAL_OPTIMIZATION}
         -DENABLE_ALLINEATE:BOOL=${ENABLE_ALLINEATE}
         -DENABLE_QWARP:BOOL=${ENABLE_QWARP}

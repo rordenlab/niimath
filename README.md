@@ -76,6 +76,7 @@ make ubsan             # Lightweight undefined-behavior checks (OpenMP-safe on m
 make sanitize          # AddressSanitizer build
 AL=0 make              # Disable allineate registration
 N4=0 make              # Disable N4 bias-field correction (-n4); --qc then skips N4
+CALC=0 make            # Disable minccalc-style expression math (--calc, -calc)
 SKULLSTRIP=1 make      # Enable surface skull stripping (-skullstrip); off by default, 64-bit native only
 REFILL=1 make          # Enable REFILL dynamic distortion correction (-refill-*); off by default, native only, needs ROMEO
 ZSTD=0 make            # Disable zstd compression support
@@ -165,6 +166,7 @@ This section lists the operations that niimath adds. Run `niimath` with no argum
 | `-bptfm <hp> <lp>` | Same as `-bptf` but does not remove the mean. Emulates fslmaths before 5.0.7. |
 | `-bwlabel <conn>` | Connected component labeling of non-zero voxels. `conn` sets the neighbors: 6, 18 or 26. |
 | `-c2h` | Reverse the `-h2c` transform. |
+| `-calc <expr> [opts]` | Evaluate a `minccalc`-style voxel expression on the current image (`A[0]`). See `--calc` below. |
 | `-ceil` | Round voxels up to the nearest integer. |
 | `-close <thr> <dx1> <dx2>` | Morphological close. Binarizes at `thr`, dilates by `dx1`, erodes by `dx2`. Fills bubbles with `thr`. |
 | `-comply <nx> <ny> <nz> <dx> <dy> <dz> <f_high> <isLinear>` | Conform to axial slices with `nx × ny × nz` voxels of `dx × dy × dz` mm. `f_high` clamps bright voxels (0.98 clamps the top 2%). `isLinear` selects linear (1) or nearest-neighbor (0) interpolation. |
@@ -787,6 +789,48 @@ BIDS wrapper: `medic.py` in the `medic_bench` repository (standard library only)
 
 Citation: Van et al. 2026, *Imaging Neuroscience* 4, [doi:10.1162/IMAG.a.1262](https://doi.org/10.1162/IMAG.a.1262), and the ROMEO reference above for the unwrapping.
 
+### `--calc [options] <in1> [<in2> ...] <out>`
+
+Evaluate `minccalc`-style voxel expressions across one or more NIfTI images. This is a clean-room BSD-2-Clause C99 engine with strict IEEE-754 arithmetic. Run `niimath --calc --help` for the full option list.
+
+Input volumes populate vector `A` as `A[0]`, `A[1]`, and so on. Lowercase identifiers hold scalars and uppercase identifiers hold vectors. Expressions support arithmetic, `^` power, comparisons, `&&`, `||`, `!`, `?:`, `=`, `;`, and `{ ... }` blocks. Control flow supports `if`/`else`, `for { id in V }`, and `let id = expr in`. Vectors support literals `[e1, e2]`, ranges `[a:b]`/`[a:b)`/`(a:b]`/`(a:b)`, comprehensions `{ i in V | expr }`, and indexing `V[i]`.
+
+Built-in scalar functions include `sqrt`, `abs`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `isnan`, `clamp`, and `segment`. Extra math functions include `floor`, `ceil`, `round`, `trunc`, `sqr`, `recip`, `log10`, `atan2`, `pow`, `mod`, `rem`, `sinh`, `cosh`, and `tanh`. Masking and finite checks include `thr`, `uthr`, `bin`, `binv`, `mas`, `nan`, `nanm`, `isinf`, and `isfinite`. Imaging transforms include `h2c`, `c2h`, `ztop`, `ztopc`, `ptoz`, and `ptozc`. The `rand()` and `randn()` functions draw deterministic uniform and normal values per voxel. Their draws stay identical across `-eval_width` settings and OpenMP thread counts.
+
+Vector reductions include `len`, `sum`, `prod`, `avg`, `std`, `median`, `perc`, `max`, `min`, `imax`, and `imin`. `min`, `max`, `std`, and `median` also accept multiple scalar arguments. `perc(V, p)` computes linear percentile `p` from 0 to 100 over vector `V`. Added function names require parentheses, so they still work as scalar variables.
+
+| Option | Description |
+|---|---|
+| `-expression <str>`, `-expr`, `-e` | Evaluate the given expression string. |
+| `-expfile <path>` | Read the expression from a file (`-` reads stdin). Leading `#` lines act as comments. |
+| `-outfile <sym> <path>` | Write named scalar variable `<sym>` to `<path>`. Repeat for multiple outputs; all positional paths become inputs. |
+| `-filelist <path>` | Read input paths from a file (`-` reads stdin). |
+| `-check_dimensions`, `-nocheck_dimensions` | Require matching world grids (default) or compare voxel dimensions only. |
+| `-propagate_nan`, `-ignore_nan` | Propagate `NaN` in `sum`, `prod`, `avg`, `std`, `median`, and `perc` (default), or ignore `NaN` elements. |
+| `-nan`, `-zero`, `-illegal_value <val>` | Set the result for illegal operations such as division by zero. Default is `NaN`. |
+| `-seed <n>` | Set the PRNG seed for `rand()` and `randn()` (non-negative number, default 1). |
+| `-eval_width <n>` | Set voxels per evaluation chunk (default 256). |
+| `-dt <float\|double>` | Set calculation precision (default `float`). |
+| `-odt <type>[+]` | Set output datatype (`char`, `short`, `ushort`, `int`, `float`, `double`, `input`, `input_force`). |
+| `-gz <0\|1\|-1>` | Set output gzip compression (default `-1`, use `FSLOUTPUTTYPE`). |
+| `-p <threads>` | Set OpenMP thread count (`0` uses all available threads). |
+| `-clobber`, `-noclobber` | Overwrite existing outputs (default) or refuse to overwrite them. |
+| `-copy_header`, `-nocopy_header` | Copy full metadata from the first input or copy geometry only. |
+| `-debug`, `-quiet`, `-verbose` | Print the parsed AST or control status messages. |
+
+Pipeline mode also provides `-calc <expr>` inside a normal command chain. The current working image becomes `A[0]`. Add extra inputs with `-in <file>`. Optional `-ignore_nan`, `-propagate_nan`, `-zero`, and `-illegal_value <val>` flags follow `<expr>`. Pipeline `-calc` uses the seed from any earlier `-seed <n>` operation (default 1). Pipeline `-nan` and `-seed` remain normal pipeline operations rather than `-calc` flags.
+
+```
+niimath --calc -e 'A[1] > 0 ? (A[0] - A[1]) / A[1] : 0' a.nii.gz b.nii.gz ratio.nii.gz
+niimath --calc -e 'avg(A)' sub1.nii.gz sub2.nii.gz sub3.nii.gz mean.nii.gz
+niimath --calc -e 'm = avg(A); s = sqrt(avg { i in [0:len(A)) | (A[i] - m)^2 }); m' -outfile m mean.nii.gz -outfile s sd.nii.gz a.nii.gz b.nii.gz c.nii.gz
+niimath --calc -seed 42 -e 'median(A) + 0.1 * randn()' a.nii.gz b.nii.gz c.nii.gz noisy_med.nii.gz
+niimath T1.nii.gz -s 2 -calc 'A[0] > 10 ? log(A[0]) : 0' out.nii.gz
+niimath a.nii.gz -calc 'clamp(A[0] - A[1], 0, 100)' -in b.nii.gz diff.nii.gz
+```
+
+Disable expression math at compile time with `CALC=0 make` or `cmake -DENABLE_CALC=OFF ..`.
+
 ### `--compare [<thresh>] <ref>`
 
 Reports whether the current image and `ref` are identical, then exits without saving an image. With `<thresh>`, the exit code is success if the largest difference is less than `thresh`. See [Compatibility with fslmaths](#compatibility-with-fslmaths) for a sample report.
@@ -919,6 +963,8 @@ The `-fugue` and `-fmapprep` commands (`src/fmap.c`) are original BSD-2-Clause c
 The optional `-refill-*` commands (`src/refill.c`) are a C port of the MATLAB reference implementation of REFILL by Simon Robinson ([simon-mri/REFILL-Dynamic-Distortion-Correction](https://github.com/simon-mri/REFILL-Dynamic-Distortion-Correction), MIT). They also port Damien Garcia's `smoothn`, `dctn` and `idctn` (BSD). The upstream notices are preserved verbatim in `src/refill.LICENSE`. Phase unwrapping uses the `-romeo` port. Both licenses are compatible with BSD-2-Clause, so a `REFILL=1` binary remains BSD-2-Clause. The commands are off by default.
 
 The optional `-skullstrip` command (`src/skullstrip.c`) adapts public-domain AFNI code by Robert W. Cox and colleagues (NIMH): spatial normalization from `thd_brainormalize.c` and `thd_automask.c`, and the surface deformation and touchup stages from `SUMA_BrainWrap.c`. That file carries no copyright notice, so it falls under AFNI's US-Government-work clause, and a US Government work is not copyrightable (17 U.S.C. §105). AFNI states this affirmatively rather than by implication. Its `LICENSE.txt` declares the tree a "United States Government Work" apart from a listed set of exceptions. It also states that "contributions without explicit licensing will be assumed to be entered into the public domain". Its `README.copyright` dates the rule to work after 15 January 2001, and the adapted files' first commits are 2001-2004, by NIH authors. AFNI's `SUMA_3dedge3`, which wraps Malandain's GPL-3.0 `Extract_Gradient_Maxima_3D`, is deliberately out of scope, which is why niimath implements only the `-no_use_edge` behavior. One item was resolved rather than argued. The nearest-neighbor index conversion was originally written after reading `THD_3dmm_to_3dind_warn` in AFNI's `thd_coords.c`, which carries an MCW copyright header and predates the public-domain cutoff. It has been replaced by a clean-room reimplementation, `ss_world_to_index`. An implementer who had read neither AFNI nor niimath reproduced a 19,139-row table of measured input and output behavior. Working only from that table, they produced masks that are byte-identical. The protocol, the table, the sufficiency check and the implementer's derivation account are in the `skullstrip_bench` repository's `clean_room/` directory. The relicense has not changed this: a clean-room result carries no attribution duty, where adapting the CC BY original would. The surface primitives (icosphere, adjacency, intersection testing, rasterization) are original BSD-2-Clause code. A binary containing this command remains BSD-2-Clause. `-skullstrip` is off by default (`SKULLSTRIP=1 make`, `cmake -DENABLE_SKULLSTRIP=ON`) and is absent from every released binary.
+
+The `--calc` and `-calc` commands (`src/calc_expr.c`, `src/calc.c`) are original BSD-2-Clause C99 code. They implement a clean-room expression engine modeled on `minccalc` with no external parser generator or third-party code.
 
 The optional `-spm_coreg` and `-spm_deface` commands are the project's entire copyleft payload. They are carried in the [niimath_gpl](https://github.com/rordenlab/niimath_gpl) submodule at `src/GPL` and are enabled only when built with `make GPL=1` or `cmake -DENABLE_GPL=ON` (`-DHAVE_GPL`). They link SPM's `spm_coreg` module, which is **GPL-2 or later**, so distribute a `GPL=1` binary under those terms, or under **GPL-3** when it also contains the Apache-2.0 N4 code (the default; build with `N4=0` to keep GPL-2-or-later). The default build contains none of this code and is BSD-2-Clause, together with the Apache-2.0 N4 code described below. The version string reported by `niimath` ends in ` GPL` or ` BSD` to show which applies, and `release_smoke.py` asserts both directions: a BSD binary that still carried `-spm_coreg` would fail the release gate.
 

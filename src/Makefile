@@ -34,6 +34,17 @@ ROMEOFLAGS= -DHAVE_ROMEO
 ROMEOOBJS= romeo.o
 ROMEO_STRICT_FP= -fno-fast-math -ffp-contract=off
 
+#minccalc-style expression math (--calc, -calc). Clean-room BSD-2-Clause C99 expression engine
+#in calc_expr.c + NIfTI/CLI driver in calc.c. Enabled by default; run "CALC=0 make" to omit it.
+#calc_expr.o is a PREBUILT OBJECT compiled STRICT-FP: the rest of niimath is whole-program
+#-ffast-math, and expression evaluation requires exact IEEE-754 NaN/Inf, division-by-zero,
+#signed-zero, and comparison semantics. CALC_STRICT_FP must come AFTER $(CFLAGS) so it wins.
+CALC ?= 1
+CALCFLAGS= -DHAVE_CALC
+CALCSRC= calc.c
+CALCOBJS= calc_expr.o
+CALC_STRICT_FP= -fno-fast-math -ffp-contract=off
+
 #Zlib flags
 ZFLAGS= -DHAVE_ZLIB -lz
 # Optional zlib-ng for native builds WITHOUT CMake. Point ZLIBNG_ROOT at a ZLIB_COMPAT build
@@ -290,6 +301,13 @@ else
 	ROMEO_SRC= romeo.c
 endif
 
+#run "CALC=0 make" for compile without minccalc-style expression math (--calc, -calc)
+ifeq "$(CALC)" "0"
+	CALCFLAGS=
+	CALCSRC=
+	CALCOBJS=
+endif
+
 #run "MEDIC=0 make" for compile without MEDIC distortion correction (--medic, -unwarp)
 #run "MOCO=0 make" for compile without rigid-body motion correction (-moco)
 #run "MOCO=1 make" to force it ON where the platform gate above defaults it off. Both directions
@@ -385,8 +403,8 @@ ifeq ($(UNAME_S),Darwin)
 	LDFLAGS =
 endif
 
-all: $(ALOBJS) $(ROMEOOBJS)
-	$(CNAME) $(CFLAGS) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(AFLAGS) $(ALOBJS) $(ROMEOFLAGS) $(ROMEOOBJS) $(MFLAGS) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) $(BMPFLAGS) -flto -o niimath
+all: $(ALOBJS) $(ROMEOOBJS) $(CALCOBJS)
+	$(CNAME) $(CFLAGS) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(AFLAGS) $(ALOBJS) $(ROMEOFLAGS) $(ROMEOOBJS) $(CALCFLAGS) $(CALCSRC) $(CALCOBJS) $(MFLAGS) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) $(BMPFLAGS) -flto -o niimath
 
 # Canonical local regression: build, then run the stdlib-only release smoke test
 # (`.github/scripts/release_smoke.py`) against the freshly built binary. It synthesizes small
@@ -394,8 +412,8 @@ all: $(ALOBJS) $(ROMEOOBJS)
 # -odt char, feature dispatch, optional zstd — with no external test data. Deeper coverage lives
 # elsewhere: the corner-case/conformance suite in the separate `niimath_tests` repo, and the WASI
 # feature-parity suite via `bun run test:wasi` in ../js (needs Zig).
-.PHONY: test stc-test skullstrip-test
-test: all stc-test skullstrip-test
+.PHONY: test stc-test skullstrip-test calc-test clean
+test: all stc-test skullstrip-test calc-test
 	python3 ../.github/scripts/release_smoke.py ./niimath
 
 # The -stc FFT primitive is validated against a naive long-double DFT at every transform length
@@ -415,6 +433,23 @@ stc-test:
 ifneq ($(STCFLAGS),)
 	@$(CNAME) -O2 -std=gnu99 -I. -o stc_fft_selftest ../test/stc_fft_selftest.c -lm && ./stc_fft_selftest && rm -f stc_fft_selftest
 endif
+
+# Standalone C99 unit tests for the strict-FP minccalc expression engine (calc_expr.c).
+# Skipped cleanly when CALC=0 so `CALC=0 make test` succeeds.
+calc-test: $(CALCOBJS)
+ifneq ($(CALCFLAGS),)
+	@$(CNAME) -std=gnu99 $(CFLAGS) -I. $(CALC_STRICT_FP) -o calc_selftest ../test/calc_selftest.c calc_expr.o -lm && ./calc_selftest && rm -f calc_selftest
+endif
+
+clean:
+	rm -f niimath niimath-noomp \
+	      allineate.o powell_newuoa.o coreg_fast.o reface.o qwarp.o \
+	      al_wasm.o pn_wasm.o cf_wasm.o rf_wasm.o \
+	      romeo*.o rm_wasm.o \
+	      calc_expr*.o calc_expr*.d .calc_expr_obj_flags* calc_selftest \
+	      allineate.d powell_newuoa.d coreg_fast.d reface.d qwarp.d romeo.d \
+	      .al_obj_flags .romeo_obj_flags \
+	      stc_fft_selftest skullstrip_selftest
 
 # The prebuilt registration objects are compiled with flags that depend on command-line
 # toggles (OMP=0, GPL=1, CNAME and its version, feature flags), but make keys rebuilds on source timestamps
@@ -470,8 +505,21 @@ force_romeo_flags: ;
 romeo.o: romeo.c romeo.h core.h nifti_io.h .romeo_obj_flags
 	$(CNAME) $(CFLAGS) $(ROMEOFLAGS) $(ROMEO_STRICT_FP) -MMD -MP -c romeo.c -o romeo.o
 
-# Auto-generated header dependencies for the prebuilt registration objects (from -MMD).
--include allineate.d powell_newuoa.d coreg_fast.d reface.d qwarp.d romeo.d
+# calc_expr.o follows the same strict-FP prebuilt-object rule as romeo.o: non-default targets
+# below emit distinct calc_expr_*.o objects and NEVER overwrite calc_expr.o. Its own flag
+# signature includes compiler version, CFLAGS, CALCFLAGS and CALC_STRICT_FP, and CALC_STRICT_FP
+# is appended AFTER $(CFLAGS) so -fno-fast-math wins over whole-program -ffast-math.
+CALC_OBJ_SIG := $(CNAME)|$(shell $(CNAME) --version 2>/dev/null | head -1)|$(CFLAGS)|$(CALCFLAGS)|$(CALC_STRICT_FP)
+.PHONY: force_calc_flags
+force_calc_flags: ;
+.calc_expr_obj_flags: force_calc_flags
+	@printf '%s' '$(CALC_OBJ_SIG)' | cmp -s - $@ 2>/dev/null || printf '%s' '$(CALC_OBJ_SIG)' > $@
+
+calc_expr.o: calc_expr.c calc_expr.h .calc_expr_obj_flags
+	$(CNAME) $(CFLAGS) $(CALCFLAGS) $(CALC_STRICT_FP) -MMD -MP -c calc_expr.c -o calc_expr.o
+
+# Auto-generated header dependencies for the prebuilt objects (from -MMD).
+-include allineate.d powell_newuoa.d coreg_fast.d reface.d qwarp.d romeo.d calc_expr.d
 
 #allineate source files for non-default targets (compiled directly, not as separate .o)
 ALSRC=
@@ -487,12 +535,14 @@ endif
 .PHONY: native-noomp
 native-noomp:
 	$(if $(ROMEOOBJS),$(CNAME) $(filter-out $(OMPFLAGS),$(CFLAGS)) $(ROMEOFLAGS) $(ROMEO_STRICT_FP) -c romeo.c -o romeo_noomp.o)
-	$(CNAME) $(filter-out $(OMPFLAGS),$(CFLAGS)) $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_noomp.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(AFLAGS) $(ALSRC) $(MFLAGS) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(filter-out $(OMPLINK),$(LDFLAGS)) $(BMPFLAGS) -flto -o niimath-noomp
+	$(if $(CALCOBJS),$(CNAME) $(filter-out $(OMPFLAGS),$(CFLAGS)) $(CALCFLAGS) $(CALC_STRICT_FP) -c calc_expr.c -o calc_expr_noomp.o)
+	$(CNAME) $(filter-out $(OMPFLAGS),$(CFLAGS)) $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_noomp.o) $(CALCFLAGS) $(CALCSRC) $(CALCOBJS:calc_expr.o=calc_expr_noomp.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(AFLAGS) $(ALSRC) $(MFLAGS) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(filter-out $(OMPLINK),$(LDFLAGS)) $(BMPFLAGS) -flto -o niimath-noomp
 
 #issue30: static build
 static:
 	$(if $(ROMEOOBJS),gcc -O3 -static -std=gnu99 $(ROMEOFLAGS) $(ROMEO_STRICT_FP) $(OMPFLAGS) -c romeo.c -o romeo_static.o)
-	gcc -O3 -static -std=gnu99 $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_static.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(AFASTMATH) $(OMPFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) -flto -o niimath
+	$(if $(CALCOBJS),gcc -O3 -static -std=gnu99 $(CALCFLAGS) $(CALC_STRICT_FP) $(OMPFLAGS) -c calc_expr.c -o calc_expr_static.o)
+	gcc -O3 -static -std=gnu99 $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_static.o) $(CALCFLAGS) $(CALCSRC) $(CALCOBJS:calc_expr.o=calc_expr_static.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(AFASTMATH) $(OMPFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) -flto -o niimath
 
 # tiny: terminal executable to emulate WASM (no OpenMP)
 tiny:
@@ -505,17 +555,20 @@ nano:
 debug: CFLAGS   = -O0 -ffunction-sections -fdata-sections
 debug:
 	$(if $(ROMEOOBJS),$(CNAME) $(CFLAGS) $(OMPFLAGS) $(ROMEOFLAGS) $(ROMEO_STRICT_FP) -c romeo.c -o romeo_dbg.o)
-	$(CNAME) $(CFLAGS) $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_dbg.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(OMPFLAGS) $(ALSRC) $(BMPFLAGS) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) -o niimath
+	$(if $(CALCOBJS),$(CNAME) $(CFLAGS) $(OMPFLAGS) $(CALCFLAGS) $(CALC_STRICT_FP) -c calc_expr.c -o calc_expr_dbg.o)
+	$(CNAME) $(CFLAGS) $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_dbg.o) $(CALCFLAGS) $(CALCSRC) $(CALCOBJS:calc_expr.o=calc_expr_dbg.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(OMPFLAGS) $(ALSRC) $(BMPFLAGS) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) -o niimath
 
 verbose:
 	$(if $(ROMEOOBJS),$(CNAME) -O0 -Wall -Wextra -Wno-sign-compare $(OMPFLAGS) $(ROMEOFLAGS) $(ROMEO_STRICT_FP) -c romeo.c -o romeo_verb.o)
-	$(CNAME) -O0 -Wall -Wextra -Wno-sign-compare $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_verb.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(OMPFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) $(BMPFLAGS) -o niimath
+	$(if $(CALCOBJS),$(CNAME) -O0 -Wall -Wextra -Wno-sign-compare $(OMPFLAGS) $(CALCFLAGS) $(CALC_STRICT_FP) -c calc_expr.c -o calc_expr_verbose.o)
+	$(CNAME) -O0 -Wall -Wextra -Wno-sign-compare $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_verb.o) $(CALCFLAGS) $(CALCSRC) $(CALCOBJS:calc_expr.o=calc_expr_verbose.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(OMPFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) $(BMPFLAGS) -o niimath
 
 # Lightweight undefined-behavior diagnostics. Unlike the Apple-Clang ASan target below,
 # UBSan is safe with Homebrew libomp on Apple Silicon and retains the normal OpenMP paths.
 ubsan:
 	$(if $(ROMEOOBJS),$(CNAME) -O1 -g -Wno-deprecated -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(OMPFLAGS) $(ROMEOFLAGS) $(ROMEO_STRICT_FP) -c romeo.c -o romeo_ubsan.o)
-	$(CNAME) -O1 -g -Wno-deprecated -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_ubsan.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(OMPFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) $(BMPFLAGS) -o niimath
+	$(if $(CALCOBJS),$(CNAME) -O1 -g -Wno-deprecated -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(OMPFLAGS) $(CALCFLAGS) $(CALC_STRICT_FP) -c calc_expr.c -o calc_expr_ubsan.o)
+	$(CNAME) -O1 -g -Wno-deprecated -fsanitize=undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_ubsan.o) $(CALCFLAGS) $(CALCSRC) $(CALCOBJS:calc_expr.o=calc_expr_ubsan.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(OMPFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(OMPLINK) $(LDFLAGS) $(BMPFLAGS) -o niimath
 
 # sanitize checks memory errors - similar to tiny/wasm
 # on MacOS consider: export MallocNanoZone=0
@@ -533,7 +586,8 @@ ubsan:
 # Run with: MallocNanoZone=0 make sanitize
 sanitize:
 	$(if $(ROMEOOBJS),$(CNAME) -O1 -g -Wno-deprecated -fsanitize=address -fno-omit-frame-pointer $(ROMEOFLAGS) $(ROMEO_STRICT_FP) -c romeo.c -o romeo_asan.o)
-	$(CNAME) -O1 -g -Wno-deprecated -fsanitize=address -fno-omit-frame-pointer $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_asan.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(LDFLAGS) $(BMPFLAGS) -o niimath
+	$(if $(CALCOBJS),$(CNAME) -O1 -g -Wno-deprecated -fsanitize=address -fno-omit-frame-pointer $(CALCFLAGS) $(CALC_STRICT_FP) -c calc_expr.c -o calc_expr_asan.o)
+	$(CNAME) -O1 -g -Wno-deprecated -fsanitize=address -fno-omit-frame-pointer $(ROMEOFLAGS) $(ROMEOOBJS:romeo.o=romeo_asan.o) $(CALCFLAGS) $(CALCSRC) $(CALCOBJS:calc_expr.o=calc_expr_asan.o) $(TFILES) $(DTFLAGS) $(QCFLAGS) $(MEDICFLAGS) $(MOCOFLAGS) $(STCFLAGS) $(FMAPFLAGS) $(N4FLAGS) $(SKULLSTRIPFLAGS) $(REFILLFLAGS) $(BWFLAGS) $(GPL_SRCS) $(GFILES) $(MFLAGS) $(AFLAGS) $(ALSRC) $(UFLAGS) $(UFLAGS64) $(ZFLAGS) $(ZSTDFLAGS) $(ZSTDLIB) $(LDFLAGS) $(BMPFLAGS) -o niimath
 
 # WASM build. The default (BSD) target is minimal. With GPL=1 it additionally links
 # allineate (-deface/-allineate) and the spm_coreg module (-spm_coreg/-spm_deface,
@@ -566,6 +620,22 @@ endif
 wasm_romeo_obj:
 	emcc -O3 $(ROMEO_STRICT_FP) -DEMSCRIPTEN -DFORCE_INT32_MAX $(ROMEOFLAGS) -c romeo.c -o rm_wasm.o
 
+# The calc_expr object is compiled STRICT-FP even in WASM: expression evaluation requires
+# exact IEEE-754 NaN/Inf, division-by-zero, signed-zero, and comparison semantics.
+# wasm-mt overrides WASM_CALC_OBJ=calc_expr_wasm_mt.o so pthread objects never clobber
+# calc_expr_wasm.o (or native calc_expr.o).
+WASM_CALC_OBJ ?= calc_expr_wasm.o
+WASM_CALC=
+WASM_CALC_PREREQ=
+ifneq "$(CALC)" "0"
+    WASM_CALC= $(CALCFLAGS) $(CALCSRC) $(WASM_CALC_OBJ)
+    WASM_CALC_PREREQ= wasm_calc_obj
+endif
+
+.PHONY: wasm_calc_obj
+wasm_calc_obj:
+	emcc -O3 $(CALC_STRICT_FP) -DEMSCRIPTEN -DFORCE_INT32_MAX $(CALCFLAGS) -c calc_expr.c -o $(WASM_CALC_OBJ)
+
 wasm_al_objs:
 	emcc -O3 -ffast-math -fno-finite-math-only -DEMSCRIPTEN $(AFLAGS) -c allineate.c -o al_wasm.o
 	emcc -O3 -ffast-math -fno-finite-math-only -DEMSCRIPTEN -c powell_newuoa.c -o pn_wasm.o
@@ -580,18 +650,18 @@ WASM_OUT= ../js/src/niimath.js
 
 # FS and ENV let pipeline drivers stage nested paths, list side outputs and set FSLOUTPUTTYPE per call
 # (libc copies ENV in its startup constructors: set it in the module's preRun, one module per call).
-wasm: $(WASM_AL_PREREQ) $(WASM_ROMEO_PREREQ)
-	emcc -O3 -ffast-math -fno-finite-math-only -DEMSCRIPTEN -DFORCE_INT32_MAX $(MFLAGS) $(GFILES) $(DT_WASM) $(QC_WASM) $(MEDIC_WASM) $(MOCO_WASM) $(STC_WASM) $(FMAP_WASM) $(N4_WASM) $(WASM_AL) $(WASM_ROMEO) $(GPL_SRCS) $(UFLAGS) $(BMPFLAGS) $(WASM_ZLIB) -s STACK_SIZE=4194304 -s EXPORTED_RUNTIME_METHODS='["callMain", "ccall", "cwrap", "FS", "ENV", "FS_createDataFile", "FS_readFile", "FS_unlink", "allocateUTF8", "getValue", "stringToUTF8", "setValue"]' -s ALLOW_MEMORY_GROWTH=1 -s WASM=1 -s EXPORT_ES6=1 -s MODULARIZE=1 -s EXPORTED_FUNCTIONS='["_main", "_malloc", "_free"]' -s INVOKE_RUN=0 $(WASM_MT_LD) -o $(WASM_OUT)
+wasm: $(WASM_AL_PREREQ) $(WASM_ROMEO_PREREQ) $(WASM_CALC_PREREQ)
+	emcc -O3 -ffast-math -fno-finite-math-only -DEMSCRIPTEN -DFORCE_INT32_MAX $(MFLAGS) $(GFILES) $(DT_WASM) $(QC_WASM) $(MEDIC_WASM) $(MOCO_WASM) $(STC_WASM) $(FMAP_WASM) $(N4_WASM) $(WASM_AL) $(WASM_ROMEO) $(WASM_CALC) $(GPL_SRCS) $(UFLAGS) $(BMPFLAGS) $(WASM_ZLIB) -s STACK_SIZE=4194304 -s EXPORTED_RUNTIME_METHODS='["callMain", "ccall", "cwrap", "FS", "ENV", "FS_createDataFile", "FS_readFile", "FS_unlink", "allocateUTF8", "getValue", "stringToUTF8", "setValue"]' -s ALLOW_MEMORY_GROWTH=1 -s WASM=1 -s EXPORT_ES6=1 -s MODULARIZE=1 -s EXPORTED_FUNCTIONS='["_main", "_malloc", "_free"]' -s INVOKE_RUN=0 $(WASM_MT_LD) -o $(WASM_OUT)
 	# hint: consider further optimizations:
 	#   wasm-opt -O3 -o output.wasm niimath.wasm; rm niimath.wasm; mv output.wasm niimath.wasm
 
 # Threaded (OpenMP) WASM for cross-origin-isolated pages; the npm loader picks it when
 # self.crossOriginIsolated, else niimath.js. EMCC_CFLAGS reaches every emcc call, so the
-# prebuilt al/pn/cf/rf/rm objects get -pthread too. The pool formula must match the cap in
+# prebuilt al/pn/cf/rf/rm/calc_expr objects get -pthread too. The pool formula must match the cap in
 # niimath.c main(): a team larger than the pool deadlocks.
 WASM_MT_LD=
 wasm-mt:
-	EMCC_CFLAGS="-fopenmp -pthread" $(MAKE) wasm WASM_OUT=../js/src/niimath-mt.js WASM_MT_LD="-s PTHREAD_POOL_SIZE='Math.min(8,navigator.hardwareConcurrency)' -s MAXIMUM_MEMORY=4GB -Wno-pthreads-mem-growth"
+	EMCC_CFLAGS="-fopenmp -pthread" $(MAKE) wasm WASM_OUT=../js/src/niimath-mt.js WASM_CALC_OBJ=calc_expr_wasm_mt.o WASM_MT_LD="-s PTHREAD_POOL_SIZE='Math.min(8,navigator.hardwareConcurrency)' -s MAXIMUM_MEMORY=4GB -Wno-pthreads-mem-growth"
 
 #WASM callMain details https://youtu.be/c8hZFtl8EuQ?si=NpAMjf7ka5XtsiYw
 

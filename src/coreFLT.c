@@ -29,6 +29,7 @@
 #ifdef USING_TIMERS
 #include <time.h>
 #endif
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -115,6 +116,9 @@
 #endif
 #ifdef HAVE_REFILL
 #include "refill.h" // REFILL dynamic distortion correction (-refill-gefm/-epifm/-centre/-unwarp)
+#endif
+#ifdef HAVE_CALC
+#include "calc.h" // minccalc-style expression math (-calc, --calc)
 #endif
 #ifdef HAVE_GPL
 #include "GPL/spmcoreg_niimath.h" // optional GPL spm_coreg module (niimath_gpl)
@@ -8375,6 +8379,150 @@ staticx int nifti_stc_wrap(nifti_image *nim, int *pac, int argc, char *argv[]) {
 }
 #endif // HAVE_STC
 
+#ifdef HAVE_CALC
+/* -calc <expr> [-in <file> ...] [-ignore_nan] [-propagate_nan] [-zero] [-illegal_value <val>]:
+ * Evaluate a minccalc-style expression on the current working image (A[0]) plus optional -in
+ * operands (A[1], A[2], ...). Supported in both -dt float and -dt double.
+ * '-nan' and '-seed' are intentionally NOT -calc sub-options because both are existing niimath
+ * pipeline ops (illegal_value already defaults to NaN, and -calc inherits the pipeline's current
+ * -seed value via `rand_seed`). */
+staticx int nifti_calc_wrap(nifti_image *nim, int *pac, int argc, char *argv[], uint64_t rand_seed) {
+	int ac = *pac;
+	const char **extra_files = NULL;
+	size_t n_extra = 0, cap_extra = 0;
+	nifti_image **extra_imgs = NULL;
+	size_t n_loaded = 0;
+	int rc = 1;
+
+	if (ac >= argc) {
+		printfx("-calc requires an expression argument\n");
+		goto cleanup;
+	}
+	const char *expr = argv[ac++];
+
+	calc_eval_opts_t opts;
+	calc_eval_opts_init(&opts);
+	opts.rand_seed = rand_seed;
+
+	while (ac < argc) {
+		if (!strcmp(argv[ac], "-in")) {
+			if (ac + 1 >= argc) {
+				printfx("-calc -in requires a filename before the output name\n");
+				goto cleanup;
+			}
+			const char *fn = argv[ac + 1];
+			if (!strcmp(fn, "-")) {
+				printfx("-calc -in does not support stdin ('-'); give an image file\n");
+				goto cleanup;
+			}
+			if (n_extra >= cap_extra) {
+				size_t new_cap = (cap_extra == 0) ? 8 : cap_extra * 2;
+				size_t bytes = 0;
+				if (new_cap < cap_extra || nii_mul_size(new_cap, sizeof(const char *), &bytes)) {
+					printfx("-calc: out of memory\n");
+					goto cleanup;
+				}
+				const char **nf = (const char **)realloc(extra_files, bytes);
+				if (!nf) {
+					printfx("-calc: out of memory\n");
+					goto cleanup;
+				}
+				extra_files = nf;
+				cap_extra = new_cap;
+			}
+			extra_files[n_extra++] = fn;
+			ac += 2;
+		} else if (!strcmp(argv[ac], "-ignore_nan")) {
+			opts.propagate_nan = 0;
+			ac += 1;
+		} else if (!strcmp(argv[ac], "-propagate_nan")) {
+			opts.propagate_nan = 1;
+			ac += 1;
+		} else if (!strcmp(argv[ac], "-zero")) {
+			opts.illegal_value = 0.0;
+			ac += 1;
+		} else if (!strcmp(argv[ac], "-illegal_value")) {
+			if (ac + 1 >= argc) {
+				printfx("-calc -illegal_value requires a value before the output name\n");
+				goto cleanup;
+			}
+			const char *s = argv[ac + 1];
+			if (!s || !*s || isspace((unsigned char)s[0])) {
+				printfx("-calc: invalid -illegal_value '%s'\n", s ? s : "");
+				goto cleanup;
+			}
+			if ((s[0] == 'n' || s[0] == 'N') &&
+			    (s[1] == 'a' || s[1] == 'A') &&
+			    (s[2] == 'n' || s[2] == 'N') &&
+			    s[3] == '\0') {
+				opts.illegal_value = calc_expr_nan();
+			} else {
+				char *end = NULL;
+				double v = strtod(s, &end);
+				if (end == s || *end != '\0' || !calc_expr_isfinite(v)) {
+					printfx("-calc: invalid -illegal_value '%s'\n", s);
+					goto cleanup;
+				}
+				opts.illegal_value = v;
+			}
+			ac += 2;
+		} else {
+			break;
+		}
+	}
+
+	static const char *const subopts[] = {
+		"-in", "-ignore_nan", "-propagate_nan", "-zero", "-illegal_value", NULL
+	};
+	if (ac == argc && subopt_as_output("-calc", argv[argc], subopts))
+		goto cleanup;
+	*pac = ac;
+
+	if (n_extra > (size_t)(INT_MAX - 1)) {
+		printfx("-calc: too many -in images\n");
+		goto cleanup;
+	}
+	if (n_extra > 0) {
+		extra_imgs = (nifti_image **)calloc(n_extra, sizeof(nifti_image *));
+		if (!extra_imgs) {
+			printfx("-calc: out of memory\n");
+			goto cleanup;
+		}
+		for (size_t k = 0; k < n_extra; k++) {
+			const char *fn = extra_files[k];
+			if (nii_admit_file_before_load(fn, "-calc", 0))
+				goto cleanup;
+			nifti_image *im = nifti_image_read(fn, 1);
+			if (!im) {
+				printfx("** failed to read NIfTI image from '%s'\n", fn);
+				goto cleanup;
+			}
+			extra_imgs[k] = im;
+			n_loaded = k + 1;
+			if (nii_admit_image_for_op(im, "-calc", 0, fn))
+				goto cleanup;
+		}
+	}
+
+#ifdef DT32
+	rc = nifti_calc_f32(nim, expr, (nifti_image *const *)extra_imgs, (int)n_extra,
+	                    &opts, CALC_DEFAULT_EVAL_WIDTH);
+#else
+	rc = nifti_calc_f64(nim, expr, (nifti_image *const *)extra_imgs, (int)n_extra,
+	                    &opts, CALC_DEFAULT_EVAL_WIDTH);
+#endif
+
+cleanup:
+	if (extra_imgs) {
+		for (size_t k = 0; k < n_loaded; k++)
+			nifti_image_free(extra_imgs[k]);
+		free(extra_imgs);
+	}
+	free(extra_files);
+	return rc;
+}
+#endif /* HAVE_CALC */
+
 /* Huge-image (> INT_MAX voxel) support, issue #67. The core calculator ops below are
    nvox_t-clean (see core.h). Any op NOT in this EXACT list keeps int-sized indexing, so a
    huge image is rejected before that op runs rather than silently corrupted (fail-closed,
@@ -8397,6 +8545,9 @@ static const char *const kHugeSafeOps[] = {
 	"-nan", "-nanm", "-rand", "-randn", "-range",
 	"-ztop", "-ztopc", "-ptoz", "-ptozc",
 	"-Tmean", "-Tmax", "-Tmaxn", "-Tmin", "-Tsum",
+#ifdef HAVE_CALC
+	"-calc",
+#endif
 	"-p", "-gz", "-odt",
 };
 
@@ -8691,6 +8842,9 @@ int main64(int argc, char *argv[]) {
 	   and wrongly disqualified the rescale (reproduced with `-gz 0` before -romeo). */
 	int nmutating = 0;
 	int no_image_out = 0;   /* set by an op whose product is a sidecar, not an image (-moco -relative) */
+#ifdef HAVE_CALC
+	uint64_t calc_rand_seed = 1ULL; /* matches calc_eval_opts_init(); updated by pipeline -seed */
+#endif
 	int nkernel = 0; // number of voxels in kernel
 	int *kernel = NULL; // default 3x3x3 kernel is created lazily by the first kernel op
 	char *end = NULL;
@@ -9434,6 +9588,19 @@ int main64(int argc, char *argv[]) {
 			continue; // ac already advanced past --slicetiming and any -tzero pair
 		}
 #endif
+		else if (!strcmp(argv[ac], "-calc")) {
+#ifdef HAVE_CALC
+			NII_NEED_ARGS(1);
+			ac++;
+			ok = nifti_calc_wrap(nim, &ac, argc, argv, calc_rand_seed);
+			if (ok)
+				goto fail;
+			continue; // ac already advanced past expression and any sub-options
+#else
+			printfx("-calc requires a build with HAVE_CALC enabled (rebuild without CALC=0 / with -DENABLE_CALC=ON)\n");
+			goto fail;
+#endif
+		}
 #ifdef HAVE_ROMEO
 		else if (!strcmp(argv[ac], "-romeo")) {
 			/* -romeo <mag|none> [options]: ROMEO phase unwrapping. Phase rescaling inspects the
@@ -9751,9 +9918,39 @@ int main64(int argc, char *argv[]) {
 				if (op == smth)
 					ok = nifti_smooth_gauss(nim, v, v, v, -6.0);
 				if (op == seed) {
-					if ((v > 0) && (v < 1))
-						v *= RAND_MAX;
-					srand((unsigned)fabs(v));
+					const char *ss = argv[ac];
+					while (isspace((unsigned char)*ss))
+						ss++;
+					char *uend = NULL;
+					errno = 0;
+					unsigned long long uv = (*ss != '\0' && *ss != '-') ? strtoull(ss, &uend, 10) : 0ULL;
+					int exact_u64 = (uend != NULL && uend != ss && *uend == '\0' && errno != ERANGE);
+#if ULLONG_MAX > UINT64_MAX
+					if (exact_u64 && uv > (unsigned long long)UINT64_MAX)
+						exact_u64 = 0;
+#endif
+					if (exact_u64) {
+						srand((unsigned)uv);
+#ifdef HAVE_CALC
+						calc_rand_seed = (uint64_t)uv;
+#endif
+					} else {
+						double sv = v;
+						if ((sv > 0) && (sv < 1))
+							sv *= RAND_MAX;
+						double asv = fabs(sv);
+						if (asv >= 0.0 && asv < ((double)UINT_MAX + 1.0))
+							srand((unsigned)asv);
+						else if (asv >= ((double)UINT_MAX + 1.0) && asv < ((double)(1ULL << 63) * 2.0))
+							srand((unsigned)(uint64_t)asv);
+#ifdef HAVE_CALC
+						double av = fabs(v);
+						if (av > 0.0 && av < 1.0)
+							av *= 2147483647.0;
+						if (calc_expr_isfinite(av) && av >= 0.0 && av < ((double)(1ULL << 63) * 2.0))
+							calc_rand_seed = (uint64_t)av;
+#endif
+					}
 				}
 			}
 		} // binary operations
