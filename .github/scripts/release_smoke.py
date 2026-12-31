@@ -5660,13 +5660,18 @@ def exercise_calc(exe: str, tmp: Path, help_text: str) -> None:
 
     ref_c2h = tmp / "calc_ref_c2h.nii"
     calc_rt = tmp / "calc_out_c2h_rt.nii"
-    require_success(run_niimath(exe, [str(calc_h2c), "-c2h", "-gz", "0", str(ref_c2h)]), "native -c2h")
+    # Use -dt double for native -c2h so float32 -freciprocal-math on (boost/10)*9 (~1.2e-4)
+    # does not drift from strict-FP double c2h(h2c(A[0])).
+    require_success(
+        run_niimath(exe, ["-dt", "double", str(calc_h2c), "-c2h", "-gz", "0", str(ref_c2h)]),
+        "native -dt double -c2h",
+    )
     require_success(
         run_niimath(exe, ["--calc", "-e", "c2h(h2c(A[0]))", "-gz", "0", str(ct_in), str(calc_rt)]),
         "--calc c2h(h2c(A[0]))",
     )
     got_rt = read_float32_nifti(calc_rt)
-    assert_array_close(got_rt, read_float32_nifti(ref_c2h), "--calc c2h(h2c) vs native -c2h")
+    assert_array_close(got_rt, read_float32_nifti(ref_c2h), "--calc c2h(h2c) vs native -dt double -c2h")
     assert_array_close(got_rt, [max(v, -1000.0) for v in ct_vals], "--calc c2h(h2c) round-trip")
 
     # 13b. Normal tail transforms ztop/ztopc/ptoz/ptozc vs native -dt double
@@ -5958,8 +5963,14 @@ def exercise_calc(exe: str, tmp: Path, help_text: str) -> None:
         if t0 == t1 or t1 == t2 or t0 == t2:
             raise AssertionError("--calc 4D %s repeated identical noise across timepoints" % expr)
 
-    # Reject invalid -seed values
-    for bad_seed in ("-1", "notanumber"):
+    # Boundary valid seeds (0, fractional (0,1), UINT64_MAX) and rejected invalid seeds
+    for good_seed in ("0", "0.5", "18446744073709551615"):
+        o_gs = tmp / ("calc_good_seed_%s.nii" % good_seed.replace(".", "_"))
+        require_success(
+            run_niimath(exe, ["--calc", "-seed", good_seed, "-e", "rand()", "-gz", "0", str(a0), str(o_gs)]),
+            "--calc -seed %s" % good_seed,
+        )
+    for bad_seed in ("-1", "notanumber", "0x10", "1e20", "nan"):
         if run_niimath(exe, ["--calc", "-seed", bad_seed, "-e", "rand()", "-gz", "0",
                              str(a0), str(tmp / "calc_bad_seed.nii")]).returncode == 0:
             raise AssertionError("--calc should reject invalid -seed %r" % bad_seed)

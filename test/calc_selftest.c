@@ -1593,7 +1593,7 @@ static void test_tier1_prng(void) {
 	double in0[NVOX];
 	double r_s42[NVOX], r_s43[NVOX], r_s0[NVOX], r_s1[NVOX];
 	double rn_s42[NVOX], rn_s43[NVOX], rn_s0[NVOX];
-	double mix_out[NVOX], loop_out[NVOX], cond_out[NVOX];
+	double mix_out[NVOX], loop_out[NVOX], cond_out[NVOX], div_loop_out[NVOX], div_noelse_out[NVOX];
 
 	for (int i = 0; i < NVOX; i++) {
 		in0[i] = (i % 2 == 0) ? (double)(i + 1) : -(double)(i + 1);
@@ -1613,6 +1613,21 @@ static void test_tier1_prng(void) {
 	                            in0, NVOX, 42ULL, loop_out, "for-loop rand/randn");
 	check_prng_width_invariance("if (A[0] > 0) rand() else randn()", in0, NVOX, 42ULL,
 	                            cond_out, "if-else rand/randn");
+	/* Divergent if/if-else inside a for loop: per-lane counters must stay width-invariant */
+	check_prng_width_invariance(
+		"s = 0; "
+		"for { i in [0:6) } { "
+		"  if (mod(abs(A[0]) + i, 3) == 0) { s = s + rand(); } "
+		"  else { s = s - 0.5 * randn(); }; "
+		"}; s",
+		in0, NVOX, 42ULL, div_loop_out, "divergent if-else in for-loop");
+	check_prng_width_invariance(
+		"s = 0; "
+		"for { i in [0:5) } { "
+		"  if (A[0] > 0) { s = s + rand(); }; "
+		"  s = s + randn(); "
+		"}; s",
+		in0, NVOX, 42ULL, div_noelse_out, "divergent if (no else) in for-loop");
 
 	/* rand(): range [0, 1), finite, non-constant, reasonable mean */
 	{
@@ -1818,7 +1833,7 @@ static void test_tier1_reductions(void) {
 	expect_expr_val("std([5, NaN])", a, 4, &ign_custom, -42.5, 0.0, "std ign 1-valid custom");
 	expect_expr_val("std([NaN, NaN])", a, 4, &ign_custom, -42.5, 0.0, "std ign all-NaN custom");
 
-	/* median(V) & median(e1, e2, ...): odd, even, unsorted, duplicates, large (>16) */
+	/* median(V) & median(e1, e2, ...): odd, even, unsorted, duplicates, large */
 	expect_expr_val("median([7.5])", a, 4, &prop_nan, 7.5, 0.0, "median 1-elem");
 	expect_expr_val("median([9, 1, 5])", a, 4, &prop_nan, 5.0, 0.0, "median odd unsorted");
 	expect_expr_val("median([50, 10, 40, 20, 30])", a, 4, &prop_nan, 30.0, 0.0, "median 5-elem unsorted");
@@ -1828,6 +1843,12 @@ static void test_tier1_reductions(void) {
 	                a, 4, &prop_nan, 10.0, 0.0, "median 19-elem unsorted");
 	expect_expr_val("median([20, 1, 19, 2, 18, 3, 17, 4, 16, 5, 15, 6, 14, 7, 13, 8, 12, 9, 11, 10])",
 	                a, 4, &prop_nan, 10.5, 0.0, "median 20-elem unsorted");
+	/* Large unsorted comprehensions (n = 100 and n = 101) exercise heapsort (n > 24)
+	 * and per-context sort scratch growth past its initial capacity (64). */
+	expect_expr_val("median({ i in [0:100) | mod(i * 37, 100) })",
+	                a, 4, &prop_nan, 49.5, 1e-13, "median 100-elem heapsort+scratch growth");
+	expect_expr_val("median({ i in [0:101) | mod(i * 37, 101) })",
+	                a, 4, &prop_nan, 50.0, 1e-13, "median 101-elem heapsort+scratch growth");
 	expect_expr_val("median(A)", a, 4, &prop_nan, 5.0, 0.0, "median(A)");
 	expect_expr_val("median(9, 1, 5)", a, 4, &prop_nan, 5.0, 0.0, "median odd sugar");
 	expect_expr_val("median(40, 10, 30, 20)", a, 4, &prop_nan, 25.0, 0.0, "median even sugar");
@@ -1863,6 +1884,19 @@ static void test_tier1_reductions(void) {
 	                a, 4, &prop_nan, 5.75, 1e-13, "perc 20-elem p=25");
 	expect_expr_val("perc([20, 1, 19, 2, 18, 3, 17, 4, 16, 5, 15, 6, 14, 7, 13, 8, 12, 9, 11, 10], 75)",
 	                a, 4, &prop_nan, 15.25, 1e-13, "perc 20-elem p=75");
+	/* Large unsorted n = 100 comprehension for perc (heapsort + scratch growth > 64) */
+	expect_expr_val("perc({ i in [0:100) | mod(i * 37, 100) }, 0)",
+	                a, 4, &prop_nan, 0.0, 1e-13, "perc 100-elem p=0");
+	expect_expr_val("perc({ i in [0:100) | mod(i * 37, 100) }, 25)",
+	                a, 4, &prop_nan, 24.75, 1e-13, "perc 100-elem p=25");
+	expect_expr_val("perc({ i in [0:100) | mod(i * 37, 100) }, 50)",
+	                a, 4, &prop_nan, 49.5, 1e-13, "perc 100-elem p=50");
+	expect_expr_val("perc({ i in [0:100) | mod(i * 37, 100) }, 75)",
+	                a, 4, &prop_nan, 74.25, 1e-13, "perc 100-elem p=75");
+	expect_expr_val("perc({ i in [0:100) | mod(i * 37, 100) }, 100)",
+	                a, 4, &prop_nan, 99.0, 1e-13, "perc 100-elem p=100");
+	expect_expr_val("perc({ i in [0:101) | mod(i * 37, 101) }, 25)",
+	                a, 4, &prop_nan, 25.0, 1e-13, "perc 101-elem p=25");
 
 	/* Exact identities: perc(V, 0)==min(V), perc(V, 50)==median(V), perc(V, 100)==max(V) */
 	expect_expr_val("V = [40, 10, 30, 20, 15, 35]; "
@@ -1879,7 +1913,7 @@ static void test_tier1_reductions(void) {
 	expect_expr_val("perc([1, 2, 3], 100.1)", a, 4, &prop_zero, 0.0, 0.0, "perc p>100 -zero");
 	expect_expr_val("perc([1, 2, 3], 100.1)", a, 4, &prop_custom, -42.5, 0.0, "perc p>100 custom");
 	expect_expr_val("perc([1, 2, 3], NaN)", a, 4, &prop_custom, nanv, 0.0, "perc p==NaN -> NaN");
-	expect_expr_val("perc([0:0)), 50)", a, 4, &prop_custom, -42.5, 0.0, "perc empty custom");
+	expect_expr_val("perc([0:0), 50)", a, 4, &prop_custom, -42.5, 0.0, "perc empty custom");
 	expect_expr_val("perc([NaN, NaN], 50)", a, 4, &ign_custom, -42.5, 0.0, "perc all-NaN custom");
 	expect_expr_val("perc([10, NaN, 2, 6, 14], 50)", a, 4, &prop_nan, nanv, 0.0, "perc prop NaN");
 	expect_expr_val("perc([10, NaN, 2, 6, 14], 50)", a, 4, &ign_nan, 8.0, 1e-14, "perc ign NaN p=50");
