@@ -59,6 +59,7 @@ typedef struct {
     int propagate_nan;     /* 1 = -propagate_nan (default), 0 = -ignore_nan */
     double illegal_value;  /* default NAN (-nan), 0.0 (-zero), or custom (-illegal_value) */
     int debug;             /* 1 = debug mode */
+    uint64_t rand_seed;    /* PRNG seed for rand()/randn() (default 1ULL) */
 } calc_eval_opts_t;
 
 typedef struct calc_program calc_program_t;
@@ -102,6 +103,10 @@ int calc_program_is_scalar(const calc_program_t *prog);
 calc_ctx_t *calc_ctx_create(const calc_program_t *prog, size_t max_width,
                             const calc_eval_opts_t *opts);
 void calc_ctx_free(calc_ctx_t *ctx);
+
+/* Set starting global voxel index for the next calc_eval_chunk() call so
+ * counter-based rand()/randn() are invariant to eval_width and OpenMP threads. */
+void calc_ctx_set_voxel_offset(calc_ctx_t *ctx, uint64_t voxel_offset);
 
 /* Evaluate one chunk of `width` voxels (1 <= width <= max_width).
  * inputs[0..n_inputs-1]: each points to `width` doubles.

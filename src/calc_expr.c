@@ -77,6 +77,7 @@ void calc_eval_opts_init(calc_eval_opts_t *opts) {
     opts->propagate_nan = 1;
     opts->illegal_value = calc_expr_nan();
     opts->debug = 0;
+    opts->rand_seed = 1ULL;
 }
 
 static int calc_mul_size(size_t a, size_t b, size_t *out) {
@@ -191,6 +192,10 @@ typedef enum {
     NODE_DIV,
     NODE_POW,
     NODE_MOD,
+    NODE_REM,
+    NODE_THR,
+    NODE_UTHR,
+    NODE_MAS,
     NODE_ATAN2,
     NODE_LT,
     NODE_LE,
@@ -201,6 +206,10 @@ typedef enum {
     NODE_AND,
     NODE_OR,
 
+    /* 0-arg scalar PRNG functions */
+    NODE_RAND,
+    NODE_RANDN,
+
     /* Unary scalar ops & math functions */
     NODE_NEG,
     NODE_POS,
@@ -208,8 +217,14 @@ typedef enum {
     NODE_ISNAN,
     NODE_ISINF,
     NODE_ISFINITE,
+    NODE_NAN_ZERO,
+    NODE_NANM,
     NODE_ABS,
     NODE_SQRT,
+    NODE_SQR,
+    NODE_RECIP,
+    NODE_BIN,
+    NODE_BINV,
     NODE_EXP,
     NODE_LOG,
     NODE_LOG10,
@@ -225,12 +240,19 @@ typedef enum {
     NODE_FLOOR,
     NODE_CEIL,
     NODE_ROUND,
+    NODE_TRUNC,
+    NODE_H2C,
+    NODE_C2H,
+    NODE_ZTOP,
+    NODE_ZTOPC,
+    NODE_PTOZ,
+    NODE_PTOZC,
 
     /* 3-arg scalar functions */
     NODE_CLAMP,
     NODE_SEGMENT,
 
-    /* 1-arg vector reductions */
+    /* Vector reductions */
     NODE_LEN,
     NODE_SUM,
     NODE_PROD,
@@ -238,7 +260,10 @@ typedef enum {
     NODE_MAX,
     NODE_MIN,
     NODE_IMAX,
-    NODE_IMIN
+    NODE_IMIN,
+    NODE_STD,
+    NODE_MEDIAN,
+    NODE_PERC
 } calc_node_kind_t;
 
 typedef struct calc_node calc_node_t;
@@ -261,6 +286,9 @@ struct calc_node {
     /* Symbol reference (NODE_IDENT, NODE_ASSIGN, NODE_FOR, NODE_GEN). */
     int sym_slot;
     int sym_is_scalar;
+
+    /* Unique call-site id for NODE_RAND / NODE_RANDN (-1 otherwise). */
+    int rand_id;
 
     /* Fixed children (up to 3). */
     calc_node_t *child[3];
@@ -299,11 +327,17 @@ struct calc_program {
     calc_node_t **all_nodes;
     size_t n_nodes;
     size_t cap_nodes;
+
+    /* Number of NODE_RAND / NODE_RANDN call sites in the AST. */
+    int n_rand_nodes;
 };
 
 static calc_node_t *prog_new_node(calc_program_t *prog, calc_node_kind_t kind,
                                   int is_scalar, int line, int col) {
     calc_node_t *n = NULL;
+    if ((kind == NODE_RAND || kind == NODE_RANDN) && prog->n_rand_nodes == INT_MAX) {
+        return NULL;
+    }
     if (prog->n_nodes == prog->cap_nodes) {
         size_t new_cap = (prog->cap_nodes == 0) ? 64 : prog->cap_nodes * 2;
         size_t bytes = 0;
@@ -321,6 +355,7 @@ static calc_node_t *prog_new_node(calc_program_t *prog, calc_node_kind_t kind,
     n->line = line;
     n->col = col;
     n->sym_slot = -1;
+    n->rand_id = (kind == NODE_RAND || kind == NODE_RANDN) ? prog->n_rand_nodes++ : -1;
     prog->all_nodes[prog->n_nodes++] = n;
     return n;
 }
@@ -911,34 +946,71 @@ static calc_node_t *make_unary_vector_reduction(calc_parser_t *p,
 }
 
 /* Contextual paren-only extensions (NOT reserved keywords). */
+typedef enum {
+    EXT_SCALAR = 0,     /* 0, 1, or 2 scalar arguments */
+    EXT_VEC_OR_MULTI,   /* 1 vector arg OR 2+ scalar args (std, median) */
+    EXT_VEC_SCALAR      /* 1 vector arg + 1 scalar arg (perc) */
+} calc_ext_sig_t;
+
 typedef struct {
     const char *name;
     size_t len;
     calc_node_kind_t kind;
     int arity;
+    calc_ext_sig_t sig;
 } calc_ext_fn_t;
 
 static const calc_ext_fn_t kExtFuncs[] = {
-    { "atan2",    5, NODE_ATAN2,    2 },
-    { "ceil",     4, NODE_CEIL,     1 },
-    { "cosh",     4, NODE_COSH,     1 },
-    { "floor",    5, NODE_FLOOR,    1 },
-    { "isfinite", 8, NODE_ISFINITE, 1 },
-    { "isinf",    5, NODE_ISINF,    1 },
-    { "log10",    5, NODE_LOG10,    1 },
-    { "mod",      3, NODE_MOD,      2 },
-    { "pow",      3, NODE_POW,      2 },
-    { "round",    5, NODE_ROUND,    1 },
-    { "sinh",     4, NODE_SINH,     1 },
-    { "tanh",     4, NODE_TANH,     1 }
+    { "atan2",    5, NODE_ATAN2,    2, EXT_SCALAR },
+    { "bin",      3, NODE_BIN,      1, EXT_SCALAR },
+    { "binv",     4, NODE_BINV,     1, EXT_SCALAR },
+    { "c2h",      3, NODE_C2H,      1, EXT_SCALAR },
+    { "ceil",     4, NODE_CEIL,     1, EXT_SCALAR },
+    { "cosh",     4, NODE_COSH,     1, EXT_SCALAR },
+    { "floor",    5, NODE_FLOOR,    1, EXT_SCALAR },
+    { "h2c",      3, NODE_H2C,      1, EXT_SCALAR },
+    { "isfinite", 8, NODE_ISFINITE, 1, EXT_SCALAR },
+    { "isinf",    5, NODE_ISINF,    1, EXT_SCALAR },
+    { "log10",    5, NODE_LOG10,    1, EXT_SCALAR },
+    { "mas",      3, NODE_MAS,      2, EXT_SCALAR },
+    { "median",   6, NODE_MEDIAN,   1, EXT_VEC_OR_MULTI },
+    { "mod",      3, NODE_MOD,      2, EXT_SCALAR },
+    { "nan",      3, NODE_NAN_ZERO, 1, EXT_SCALAR },
+    { "nanm",     4, NODE_NANM,     1, EXT_SCALAR },
+    { "perc",     4, NODE_PERC,     2, EXT_VEC_SCALAR },
+    { "pow",      3, NODE_POW,      2, EXT_SCALAR },
+    { "ptoz",     4, NODE_PTOZ,     1, EXT_SCALAR },
+    { "ptozc",    5, NODE_PTOZC,    1, EXT_SCALAR },
+    { "rand",     4, NODE_RAND,     0, EXT_SCALAR },
+    { "randn",    5, NODE_RANDN,    0, EXT_SCALAR },
+    { "recip",    5, NODE_RECIP,    1, EXT_SCALAR },
+    { "rem",      3, NODE_REM,      2, EXT_SCALAR },
+    { "round",    5, NODE_ROUND,    1, EXT_SCALAR },
+    { "sinh",     4, NODE_SINH,     1, EXT_SCALAR },
+    { "sqr",      3, NODE_SQR,      1, EXT_SCALAR },
+    { "std",      3, NODE_STD,      1, EXT_VEC_OR_MULTI },
+    { "tanh",     4, NODE_TANH,     1, EXT_SCALAR },
+    { "thr",      3, NODE_THR,      2, EXT_SCALAR },
+    { "trunc",    5, NODE_TRUNC,    1, EXT_SCALAR },
+    { "uthr",     4, NODE_UTHR,     2, EXT_SCALAR },
+    { "ztop",     4, NODE_ZTOP,     1, EXT_SCALAR },
+    { "ztopc",    5, NODE_ZTOPC,    1, EXT_SCALAR }
 };
 
 static const calc_ext_fn_t *lookup_ext_func(const char *s, size_t len) {
-    size_t i;
-    for (i = 0; i < sizeof(kExtFuncs) / sizeof(kExtFuncs[0]); i++) {
-        if (kExtFuncs[i].len == len && memcmp(s, kExtFuncs[i].name, len) == 0) {
-            return &kExtFuncs[i];
+    size_t lo = 0;
+    size_t hi = sizeof(kExtFuncs) / sizeof(kExtFuncs[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        size_t mlen = kExtFuncs[mid].len;
+        size_t cmp_len = (len < mlen) ? len : mlen;
+        int c = memcmp(s, kExtFuncs[mid].name, cmp_len);
+        if (c == 0) {
+            if (len == mlen) return &kExtFuncs[mid];
+            c = (len < mlen) ? -1 : 1;
         }
+        if (c < 0) hi = mid;
+        else lo = mid + 1;
     }
     return NULL;
 }
@@ -1638,9 +1710,7 @@ static calc_node_t *parse_primary(calc_parser_t *p) {
             /* Contextual paren-only extension functions: ONLY when followed by '('. */
             if (parser_peek2(p).kind == TOK_LPAREN) {
                 const calc_ext_fn_t *fn = lookup_ext_func(id_tok.start, id_tok.len);
-                calc_node_t *args[2] = { NULL, NULL };
-                calc_node_t *n = NULL;
-                int i;
+                int lp_line, lp_col;
 
                 if (!fn) {
                     parser_error(p, CALC_ERR_SYNTAX, line, col,
@@ -1650,36 +1720,194 @@ static calc_node_t *parse_primary(calc_parser_t *p) {
                 }
                 if (!parser_enter(p, line, col)) return NULL;
                 parser_advance(p); /* consume name */
+                lp_line = p->cur.line;
+                lp_col = p->cur.col;
                 parser_advance(p); /* consume '(' */
-                for (i = 0; i < fn->arity; i++) {
-                    if (i > 0 && !parser_expect(p, TOK_COMMA, "','")) {
+
+                if (fn->sig == EXT_VEC_OR_MULTI) {
+                    /* Vector reduction with multi-arg scalar sugar: std(...), median(...) */
+                    calc_node_t *e0 = NULL;
+                    if (p->cur.kind == TOK_RPAREN) {
+                        parser_leave(p);
+                        parser_error(p, CALC_ERR_SYNTAX, p->cur.line, p->cur.col,
+                                     "'%s()' requires at least one argument", fn->name);
+                        return NULL;
+                    }
+                    e0 = parse_expr(p);
+                    if (!e0 || p->status != CALC_OK) {
                         parser_leave(p);
                         return NULL;
                     }
-                    args[i] = parse_expr(p);
-                    if (!args[i] || p->status != CALC_OK) {
+                    if (p->cur.kind == TOK_COLON) {
+                        calc_node_t *rng = finish_range(p, e0, 0, lp_line, lp_col);
+                        parser_leave(p);
+                        return make_unary_vector_reduction(p, fn->kind, rng,
+                                                           line, col, fn->name);
+                    }
+                    if (p->cur.kind == TOK_COMMA) {
+                        calc_node_t **items = NULL;
+                        size_t count = 0, cap = 4;
+                        calc_node_t *vec = NULL;
+                        if (!e0->is_scalar) {
+                            parser_leave(p);
+                            parser_error(p, CALC_ERR_TYPE, line, col,
+                                         "multi-argument '%s(...)' requires scalar arguments",
+                                         fn->name);
+                            return NULL;
+                        }
+                        items = (calc_node_t **)malloc(cap * sizeof(*items));
+                        if (!items) { parser_leave(p); parser_oom(p); return NULL; }
+                        items[count++] = e0;
+
+                        while (p->cur.kind == TOK_COMMA) {
+                            calc_node_t *ek = NULL;
+                            parser_advance(p);
+                            ek = parse_expr(p);
+                            if (!ek || p->status != CALC_OK) {
+                                free(items);
+                                parser_leave(p);
+                                return NULL;
+                            }
+                            if (!ek->is_scalar) {
+                                free(items);
+                                parser_leave(p);
+                                parser_error(p, CALC_ERR_TYPE, line, col,
+                                             "multi-argument '%s(...)' requires scalar arguments",
+                                             fn->name);
+                                return NULL;
+                            }
+                            if (count >= CALC_MAX_VEC_LEN) {
+                                free(items);
+                                parser_leave(p);
+                                parser_error(p, CALC_ERR_SYNTAX, line, col,
+                                             "multi-argument '%s(...)' exceeds maximum length",
+                                             fn->name);
+                                return NULL;
+                            }
+                            if (count == cap) {
+                                size_t new_cap = cap * 2;
+                                size_t bytes = 0;
+                                calc_node_t **tmp = NULL;
+                                if (!calc_mul_size(new_cap, sizeof(*tmp), &bytes)) {
+                                    free(items);
+                                    parser_leave(p);
+                                    parser_oom(p);
+                                    return NULL;
+                                }
+                                tmp = (calc_node_t **)realloc(items, bytes);
+                                if (!tmp) {
+                                    free(items);
+                                    parser_leave(p);
+                                    parser_oom(p);
+                                    return NULL;
+                                }
+                                items = tmp;
+                                cap = new_cap;
+                            }
+                            items[count++] = ek;
+                        }
+                        if (!parser_expect(p, TOK_RPAREN, "')'")) {
+                            free(items);
+                            parser_leave(p);
+                            return NULL;
+                        }
+                        vec = prog_new_node(p->prog, NODE_VEC, 0, lp_line, lp_col);
+                        if (!vec) {
+                            free(items);
+                            parser_leave(p);
+                            parser_oom(p);
+                            return NULL;
+                        }
+                        vec->items = items;
+                        vec->n_items = count;
+                        parser_leave(p);
+                        return make_unary_vector_reduction(p, fn->kind, vec,
+                                                           line, col, fn->name);
+                    }
+                    if (!parser_expect(p, TOK_RPAREN, "')'")) {
                         parser_leave(p);
                         return NULL;
                     }
-                    if (!args[i]->is_scalar) {
+                    parser_leave(p);
+                    return make_unary_vector_reduction(p, fn->kind, e0,
+                                                       line, col, fn->name);
+                } else if (fn->sig == EXT_VEC_SCALAR) {
+                    /* 1 vector arg + 1 scalar arg: perc(V, p) */
+                    calc_node_t *varg = NULL;
+                    calc_node_t *sarg = NULL;
+                    calc_node_t *n = NULL;
+                    varg = parse_expr(p);
+                    if (!varg || p->status != CALC_OK) {
+                        parser_leave(p);
+                        return NULL;
+                    }
+                    if (varg->is_scalar) {
                         parser_leave(p);
                         parser_error(p, CALC_ERR_TYPE, line, col,
-                                     "argument %d of '%s' must be scalar",
-                                     i + 1, fn->name);
+                                     "argument 1 of '%s' must be a vector", fn->name);
                         return NULL;
                     }
-                }
-                if (!parser_expect(p, TOK_RPAREN, "')'")) {
+                    if (!parser_expect(p, TOK_COMMA, "','")) {
+                        parser_leave(p);
+                        return NULL;
+                    }
+                    sarg = parse_expr(p);
+                    if (!sarg || p->status != CALC_OK) {
+                        parser_leave(p);
+                        return NULL;
+                    }
+                    if (!sarg->is_scalar) {
+                        parser_leave(p);
+                        parser_error(p, CALC_ERR_TYPE, line, col,
+                                     "argument 2 of '%s' must be scalar", fn->name);
+                        return NULL;
+                    }
+                    if (!parser_expect(p, TOK_RPAREN, "')'")) {
+                        parser_leave(p);
+                        return NULL;
+                    }
                     parser_leave(p);
-                    return NULL;
-                }
-                parser_leave(p);
+                    n = prog_new_node(p->prog, fn->kind, 1, line, col);
+                    if (!n) { parser_oom(p); return NULL; }
+                    n->child[0] = varg;
+                    n->child[1] = sarg;
+                    n->n_fixed = 2;
+                    return n;
+                } else {
+                    /* 0, 1, or 2 scalar arguments */
+                    calc_node_t *args[2] = { NULL, NULL };
+                    calc_node_t *n = NULL;
+                    int i;
+                    for (i = 0; i < fn->arity; i++) {
+                        if (i > 0 && !parser_expect(p, TOK_COMMA, "','")) {
+                            parser_leave(p);
+                            return NULL;
+                        }
+                        args[i] = parse_expr(p);
+                        if (!args[i] || p->status != CALC_OK) {
+                            parser_leave(p);
+                            return NULL;
+                        }
+                        if (!args[i]->is_scalar) {
+                            parser_leave(p);
+                            parser_error(p, CALC_ERR_TYPE, line, col,
+                                         "argument %d of '%s' must be scalar",
+                                         i + 1, fn->name);
+                            return NULL;
+                        }
+                    }
+                    if (!parser_expect(p, TOK_RPAREN, "')'")) {
+                        parser_leave(p);
+                        return NULL;
+                    }
+                    parser_leave(p);
 
-                n = prog_new_node(p->prog, fn->kind, 1, line, col);
-                if (!n) { parser_oom(p); return NULL; }
-                for (i = 0; i < fn->arity; i++) n->child[i] = args[i];
-                n->n_fixed = fn->arity;
-                return n;
+                    n = prog_new_node(p->prog, fn->kind, 1, line, col);
+                    if (!n) { parser_oom(p); return NULL; }
+                    for (i = 0; i < fn->arity; i++) n->child[i] = args[i];
+                    n->n_fixed = fn->arity;
+                    return n;
+                }
             }
 
             /* Variable reference. */
@@ -2177,6 +2405,10 @@ static const char *node_kind_name(calc_node_kind_t k) {
         case NODE_DIV:      return "DIV";
         case NODE_POW:      return "POW";
         case NODE_MOD:      return "MOD";
+        case NODE_REM:      return "REM";
+        case NODE_THR:      return "THR";
+        case NODE_UTHR:     return "UTHR";
+        case NODE_MAS:      return "MAS";
         case NODE_ATAN2:    return "ATAN2";
         case NODE_LT:       return "LT";
         case NODE_LE:       return "LE";
@@ -2186,14 +2418,22 @@ static const char *node_kind_name(calc_node_kind_t k) {
         case NODE_NE:       return "NE";
         case NODE_AND:      return "AND";
         case NODE_OR:       return "OR";
+        case NODE_RAND:     return "RAND";
+        case NODE_RANDN:    return "RANDN";
         case NODE_NEG:      return "NEG";
         case NODE_POS:      return "POS";
         case NODE_NOT:      return "NOT";
         case NODE_ISNAN:    return "ISNAN";
         case NODE_ISINF:    return "ISINF";
         case NODE_ISFINITE: return "ISFINITE";
+        case NODE_NAN_ZERO: return "NAN_ZERO";
+        case NODE_NANM:     return "NANM";
         case NODE_ABS:      return "ABS";
         case NODE_SQRT:     return "SQRT";
+        case NODE_SQR:      return "SQR";
+        case NODE_RECIP:    return "RECIP";
+        case NODE_BIN:      return "BIN";
+        case NODE_BINV:     return "BINV";
         case NODE_EXP:      return "EXP";
         case NODE_LOG:      return "LOG";
         case NODE_LOG10:    return "LOG10";
@@ -2209,6 +2449,13 @@ static const char *node_kind_name(calc_node_kind_t k) {
         case NODE_FLOOR:    return "FLOOR";
         case NODE_CEIL:     return "CEIL";
         case NODE_ROUND:    return "ROUND";
+        case NODE_TRUNC:    return "TRUNC";
+        case NODE_H2C:      return "H2C";
+        case NODE_C2H:      return "C2H";
+        case NODE_ZTOP:     return "ZTOP";
+        case NODE_ZTOPC:    return "ZTOPC";
+        case NODE_PTOZ:     return "PTOZ";
+        case NODE_PTOZC:    return "PTOZC";
         case NODE_CLAMP:    return "CLAMP";
         case NODE_SEGMENT:  return "SEGMENT";
         case NODE_LEN:      return "LEN";
@@ -2219,6 +2466,9 @@ static const char *node_kind_name(calc_node_kind_t k) {
         case NODE_MIN:      return "MIN";
         case NODE_IMAX:     return "IMAX";
         case NODE_IMIN:     return "IMIN";
+        case NODE_STD:      return "STD";
+        case NODE_MEDIAN:   return "MEDIAN";
+        case NODE_PERC:     return "PERC";
     }
     return "UNKNOWN";
 }
@@ -2259,6 +2509,10 @@ static void dump_node(const calc_program_t *prog, const calc_node_t *n,
             sb_appendf(sb, " %c:%c\n",
                        (n->flags & CALC_RANGE_EXACT_LOWER) ? '[' : '(',
                        (n->flags & CALC_RANGE_EXACT_UPPER) ? ']' : ')');
+            break;
+        case NODE_RAND:
+        case NODE_RANDN:
+            sb_appendf(sb, " (id %d)\n", n->rand_id);
             break;
         default:
             sb_appendf(sb, "\n");
@@ -2343,6 +2597,16 @@ struct calc_ctx {
     uint8_t **mask_pool;
     size_t mask_pool_len;
     size_t mask_pool_cap;
+
+    /* Starting global voxel index for counter-based PRNG invariance. */
+    uint64_t voxel_offset;
+
+    /* Per-node, per-lane PRNG invocation counters: n_rand_nodes * max_width. */
+    uint64_t *rand_inv;
+
+    /* Reusable per-thread scratch buffer for median()/perc() sorting (no qsort). */
+    double *sort_scratch;
+    size_t sort_scratch_cap;
 
     /* Per-eval error state (no globals). */
     calc_status_t status;
@@ -2545,11 +2809,26 @@ calc_ctx_t *calc_ctx_create(const calc_program_t *prog, size_t max_width,
         if (!ctx->vec_slots) goto fail;
     }
 
+    if (prog->n_rand_nodes > 0) {
+        size_t total_rand = 0;
+        if (!calc_mul_size((size_t)prog->n_rand_nodes, max_width, &total_rand) ||
+            !calc_mul_size(total_rand, sizeof(uint64_t), &bytes)) {
+            goto fail;
+        }
+        ctx->rand_inv = (uint64_t *)calloc(total_rand, sizeof(uint64_t));
+        if (!ctx->rand_inv) goto fail;
+    }
+
     return ctx;
 
 fail:
     calc_ctx_free(ctx);
     return NULL;
+}
+
+void calc_ctx_set_voxel_offset(calc_ctx_t *ctx, uint64_t voxel_offset) {
+    if (!ctx) return;
+    ctx->voxel_offset = voxel_offset;
 }
 
 void calc_ctx_free(calc_ctx_t *ctx) {
@@ -2558,6 +2837,8 @@ void calc_ctx_free(calc_ctx_t *ctx) {
     if (!ctx) return;
 
     free(ctx->scalar_slots);
+    free(ctx->rand_inv);
+    free(ctx->sort_scratch);
 
     if (ctx->vec_slots && ctx->prog) {
         for (s = 0; s < ctx->prog->n_vector_syms; s++) {
@@ -2675,6 +2956,160 @@ static double eval_pow_strict(double a, double b, double illegal) {
     return r;
 }
 
+/* Clean-room BSD-2-Clause normal upper tail Q(z) = P(Z > z) = 0.5*erfc(z/sqrt(2))
+ * and its inverse Q^{-1}(p), using the Hastings (1955) / Abramowitz-Stegun 26.2.23
+ * rational initial estimate refined by Newton-Raphson iterations on erfc(). */
+static double calc_qg(double z) {
+    static const double kInvSqrt2 = 0.707106781186547524400844362104849039;
+    return 0.5 * erfc(z * kInvSqrt2);
+}
+
+static double calc_qginv(double p) {
+    static const double kInvSqrt2Pi = 0.398942280401432677939946059934381868;
+    static const double kMaxZ = 13.0;
+    static const double kTailCutoff = 6.1172e-39; /* Q(13.0) ~= 6.1171644e-39 */
+    double tail;
+    double sign;
+    double t, num, den, z;
+    int iter;
+
+    if (p == 0.5) return 0.0;
+    if (p < 0.5) {
+        tail = p;
+        sign = 1.0;
+    } else {
+        tail = 1.0 - p;
+        sign = -1.0;
+    }
+
+    if (tail <= kTailCutoff) {
+        return sign * kMaxZ;
+    }
+
+    t = sqrt(-2.0 * log(tail));
+    num = (0.010328 * t + 0.802853) * t + 2.515517;
+    den = ((0.001308 * t + 0.189269) * t + 1.432788) * t + 1.0;
+    z = t - num / den;
+
+    for (iter = 0; iter < 4; iter++) {
+        double err = calc_qg(z) - tail;
+        double pdf = kInvSqrt2Pi * exp(-0.5 * z * z);
+        if (pdf == 0.0) break;
+        z += err / pdf;
+    }
+
+    if (z > kMaxZ) z = kMaxZ;
+    if (z < 0.0) z = 0.0;
+    return sign * z;
+}
+
+/* Deterministic counter-based SplitMix64 mixer (Stafford Mix13). */
+static uint64_t calc_splitmix64_mix(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static uint64_t calc_prng_state(uint64_t seed, uint64_t voxel_idx,
+                                uint64_t node_id, uint64_t inv) {
+    uint64_t s = calc_splitmix64_mix(seed + 0x9e3779b97f4a7c15ULL);
+    s = calc_splitmix64_mix(s ^ (voxel_idx + 0x9e3779b97f4a7c15ULL));
+    s = calc_splitmix64_mix(s ^ (node_id + 0xbf58476d1ce4e5b9ULL));
+    s = calc_splitmix64_mix(s ^ (inv + 0x94d049bb133111ebULL));
+    return s;
+}
+
+/* In-place sorting on per-thread scratch (insertion sort + heapsort; no qsort).
+ * Caller guarantees no NaN elements are present in a[0..n-1]. */
+static double *ctx_sort_scratch_ensure(calc_ctx_t *ctx, size_t need) {
+    size_t new_cap;
+    size_t bytes = 0;
+    double *tmp = NULL;
+    if (need <= ctx->sort_scratch_cap) {
+        return ctx->sort_scratch;
+    }
+    new_cap = (ctx->sort_scratch_cap == 0) ? 64 : ctx->sort_scratch_cap;
+    while (new_cap < need) {
+        if (new_cap > ((size_t)-1) / 2) {
+            new_cap = need;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (!calc_mul_size(new_cap, sizeof(double), &bytes)) {
+        ctx_set_err(ctx, CALC_ERR_NOMEM, 0, 0, "sort scratch allocation overflow");
+        return NULL;
+    }
+    tmp = (double *)realloc(ctx->sort_scratch, bytes);
+    if (!tmp) {
+        ctx_set_err(ctx, CALC_ERR_NOMEM, 0, 0, "out of memory allocating sort scratch");
+        return NULL;
+    }
+    ctx->sort_scratch = tmp;
+    ctx->sort_scratch_cap = new_cap;
+    return ctx->sort_scratch;
+}
+
+static void calc_sift_down(double *a, size_t root, size_t end) {
+    if (end == 0) return;
+    while (root <= (end - 1) / 2) {
+        size_t child = root * 2 + 1;
+        size_t swap_idx = root;
+        if (a[swap_idx] < a[child]) {
+            swap_idx = child;
+        }
+        if (child + 1 <= end && a[swap_idx] < a[child + 1]) {
+            swap_idx = child + 1;
+        }
+        if (swap_idx == root) return;
+        {
+            double tmp = a[root];
+            a[root] = a[swap_idx];
+            a[swap_idx] = tmp;
+        }
+        root = swap_idx;
+    }
+}
+
+static void calc_sort_doubles(double *a, size_t n) {
+    size_t i;
+    if (n <= 1) return;
+    if (n <= 24) {
+        for (i = 1; i < n; i++) {
+            double key = a[i];
+            size_t j = i;
+            while (j > 0 && a[j - 1] > key) {
+                a[j] = a[j - 1];
+                j--;
+            }
+            a[j] = key;
+        }
+        return;
+    }
+    i = n / 2;
+    while (i > 0) {
+        i--;
+        calc_sift_down(a, i, n - 1);
+    }
+    i = n - 1;
+    while (i > 0) {
+        double tmp = a[0];
+        a[0] = a[i];
+        a[i] = tmp;
+        i--;
+        calc_sift_down(a, 0, i);
+    }
+}
+
+static double calc_midpoint_safe(double lo, double hi) {
+    if (lo == hi) return lo;
+    if (calc_expr_isfinite(lo) && calc_expr_isfinite(hi)) {
+        double s = lo + hi;
+        return calc_expr_isfinite(s) ? (0.5 * s) : (0.5 * lo + 0.5 * hi);
+    }
+    return 0.5 * lo + 0.5 * hi;
+}
+
 static double *eval_scalar(calc_ctx_t *ctx, size_t width,
                            const uint8_t *mask, const calc_node_t *n) {
     double nan_val = calc_expr_nan();
@@ -2697,6 +3132,40 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
             double *out = ctx_buf_acquire(ctx);
             if (!out) return NULL;
             for (i = 0; i < width; i++) out[i] = nan_val;
+            return out;
+        }
+
+        case NODE_RAND:
+        case NODE_RANDN: {
+            static const double kInv2Pow53 = 1.0 / 9007199254740992.0;
+            static const double kTwoPi = 6.283185307179586476925286766559005768;
+            double *out = ctx_buf_acquire(ctx);
+            uint64_t *inv_row;
+            uint64_t seed = ctx->opts.rand_seed;
+            uint64_t node_id = (uint64_t)n->rand_id;
+            if (!out) return NULL;
+            inv_row = &ctx->rand_inv[(size_t)n->rand_id * ctx->max_width];
+            for (i = 0; i < width; i++) {
+                uint64_t inv, state;
+                if (mask && !mask[i]) {
+                    out[i] = nan_val;
+                    continue;
+                }
+                inv = inv_row[i]++;
+                state = calc_prng_state(seed, ctx->voxel_offset + (uint64_t)i,
+                                        node_id, inv);
+                if (n->kind == NODE_RAND) {
+                    uint64_t u = calc_splitmix64_mix(state + 0x9e3779b97f4a7c15ULL);
+                    out[i] = (double)(u >> 11) * kInv2Pow53;
+                } else {
+                    uint64_t u1_raw = calc_splitmix64_mix(state + 0x9e3779b97f4a7c15ULL);
+                    uint64_t u2_raw = calc_splitmix64_mix(state + 0x3c6ef372fe94f82aULL);
+                    double u1 = ((double)(u1_raw >> 11) + 0.5) * kInv2Pow53;
+                    double u2 = (double)(u2_raw >> 11) * kInv2Pow53;
+                    if (u1 >= 1.0) u1 = 1.0 - kInv2Pow53;
+                    out[i] = sqrt(-2.0 * log(u1)) * cos(kTwoPi * u2);
+                }
+            }
             return out;
         }
 
@@ -3075,6 +3544,204 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
             return out;
         }
 
+        case NODE_STD: {
+            calc_vec_val_t v;
+            double *out = NULL;
+            int prop_nan = ctx->opts.propagate_nan;
+            memset(&v, 0, sizeof(v));
+
+            if (!eval_vector(ctx, width, mask, n->child[0], &v)) {
+                vec_val_release(ctx, &v);
+                return NULL;
+            }
+            out = ctx_buf_acquire(ctx);
+            if (!out) {
+                vec_val_release(ctx, &v);
+                return NULL;
+            }
+            for (i = 0; i < width; i++) {
+                double sum = 0.0;
+                double mean, sum_sq = 0.0;
+                size_t nvalid = 0;
+                int has_nan = 0;
+                if (mask && !mask[i]) {
+                    out[i] = nan_val;
+                    continue;
+                }
+                for (k = 0; k < v.len; k++) {
+                    double val = vec_val_elem(&v, k)[i];
+                    if (calc_expr_isnan(val)) {
+                        has_nan = 1;
+                    } else {
+                        sum += val;
+                        nvalid++;
+                    }
+                }
+                if ((has_nan && prop_nan) || nvalid < 2) {
+                    out[i] = illegal;
+                    continue;
+                }
+                mean = sum / (double)nvalid;
+                for (k = 0; k < v.len; k++) {
+                    double val = vec_val_elem(&v, k)[i];
+                    if (!calc_expr_isnan(val)) {
+                        double diff = val - mean;
+                        sum_sq += diff * diff;
+                    }
+                }
+                out[i] = sqrt(sum_sq / (double)(nvalid - 1));
+            }
+            vec_val_release(ctx, &v);
+            return out;
+        }
+
+        case NODE_MEDIAN: {
+            calc_vec_val_t v;
+            double *out = NULL;
+            double *scratch = NULL;
+            int prop_nan = ctx->opts.propagate_nan;
+            memset(&v, 0, sizeof(v));
+
+            if (!eval_vector(ctx, width, mask, n->child[0], &v)) {
+                vec_val_release(ctx, &v);
+                return NULL;
+            }
+            if (v.len > 0) {
+                scratch = ctx_sort_scratch_ensure(ctx, v.len);
+                if (!scratch) {
+                    vec_val_release(ctx, &v);
+                    return NULL;
+                }
+            }
+            out = ctx_buf_acquire(ctx);
+            if (!out) {
+                vec_val_release(ctx, &v);
+                return NULL;
+            }
+            for (i = 0; i < width; i++) {
+                size_t nvalid = 0;
+                int has_nan = 0;
+                if (mask && !mask[i]) {
+                    out[i] = nan_val;
+                    continue;
+                }
+                for (k = 0; k < v.len; k++) {
+                    double val = vec_val_elem(&v, k)[i];
+                    if (calc_expr_isnan(val)) {
+                        has_nan = 1;
+                    } else {
+                        scratch[nvalid++] = val;
+                    }
+                }
+                if ((has_nan && prop_nan) || nvalid == 0) {
+                    out[i] = illegal;
+                    continue;
+                }
+                calc_sort_doubles(scratch, nvalid);
+                if (nvalid % 2 == 1) {
+                    out[i] = scratch[nvalid / 2];
+                } else {
+                    out[i] = calc_midpoint_safe(scratch[nvalid / 2 - 1],
+                                                scratch[nvalid / 2]);
+                }
+            }
+            vec_val_release(ctx, &v);
+            return out;
+        }
+
+        case NODE_PERC: {
+            calc_vec_val_t v;
+            double *p_buf = NULL;
+            double *out = NULL;
+            double *scratch = NULL;
+            int prop_nan = ctx->opts.propagate_nan;
+            memset(&v, 0, sizeof(v));
+
+            if (!eval_vector(ctx, width, mask, n->child[0], &v)) goto perc_cleanup;
+            p_buf = eval_scalar(ctx, width, mask, n->child[1]);
+            if (!p_buf || ctx->status != CALC_OK) goto perc_cleanup;
+            if (v.len > 0) {
+                scratch = ctx_sort_scratch_ensure(ctx, v.len);
+                if (!scratch) goto perc_cleanup;
+            }
+
+            out = p_buf;
+            p_buf = NULL;
+
+            for (i = 0; i < width; i++) {
+                double pct;
+                size_t nvalid = 0;
+                int has_nan = 0;
+                if (mask && !mask[i]) {
+                    out[i] = nan_val;
+                    continue;
+                }
+                pct = out[i];
+                if (calc_expr_isnan(pct)) {
+                    out[i] = nan_val;
+                    continue;
+                }
+                if (pct < 0.0 || pct > 100.0) {
+                    out[i] = illegal;
+                    continue;
+                }
+                for (k = 0; k < v.len; k++) {
+                    double val = vec_val_elem(&v, k)[i];
+                    if (calc_expr_isnan(val)) {
+                        has_nan = 1;
+                    } else {
+                        scratch[nvalid++] = val;
+                    }
+                }
+                if ((has_nan && prop_nan) || nvalid == 0) {
+                    out[i] = illegal;
+                    continue;
+                }
+                if (nvalid == 1) {
+                    out[i] = scratch[0];
+                    continue;
+                }
+                calc_sort_doubles(scratch, nvalid);
+                if (pct == 0.0) {
+                    out[i] = scratch[0];
+                } else if (pct == 100.0) {
+                    out[i] = scratch[nvalid - 1];
+                } else {
+                    double idx = (pct / 100.0) * (double)(nvalid - 1);
+                    size_t lo_i = (size_t)floor(idx);
+                    if (lo_i >= nvalid - 1) {
+                        out[i] = scratch[nvalid - 1];
+                    } else {
+                        size_t hi_i = lo_i + 1;
+                        double frac = idx - (double)lo_i;
+                        double a = scratch[lo_i];
+                        double b = scratch[hi_i];
+                        if (frac == 0.0 || a == b) {
+                            out[i] = a;
+                        } else if (frac == 0.5) {
+                            out[i] = calc_midpoint_safe(a, b);
+                        } else if (calc_expr_isfinite(a) && calc_expr_isfinite(b)) {
+                            double diff = b - a;
+                            out[i] = calc_expr_isfinite(diff)
+                                ? (a + frac * diff)
+                                : ((1.0 - frac) * a + frac * b);
+                        } else {
+                            out[i] = (1.0 - frac) * a + frac * b;
+                        }
+                    }
+                }
+            }
+
+        perc_cleanup:
+            vec_val_release(ctx, &v);
+            ctx_buf_release(ctx, p_buf);
+            if (ctx->status != CALC_OK) {
+                ctx_buf_release(ctx, out);
+                return NULL;
+            }
+            return out;
+        }
+
         /* Unary scalar ops & math functions (1 scalar argument). */
         case NODE_NEG:
         case NODE_POS:
@@ -3082,8 +3749,14 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
         case NODE_ISNAN:
         case NODE_ISINF:
         case NODE_ISFINITE:
+        case NODE_NAN_ZERO:
+        case NODE_NANM:
         case NODE_ABS:
         case NODE_SQRT:
+        case NODE_SQR:
+        case NODE_RECIP:
+        case NODE_BIN:
+        case NODE_BINV:
         case NODE_EXP:
         case NODE_LOG:
         case NODE_LOG10:
@@ -3098,7 +3771,14 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
         case NODE_TANH:
         case NODE_FLOOR:
         case NODE_CEIL:
-        case NODE_ROUND: {
+        case NODE_ROUND:
+        case NODE_TRUNC:
+        case NODE_H2C:
+        case NODE_C2H:
+        case NODE_ZTOP:
+        case NODE_ZTOPC:
+        case NODE_PTOZ:
+        case NODE_PTOZC: {
             double *a0 = eval_scalar(ctx, width, mask, n->child[0]);
             if (!a0 || ctx->status != CALC_OK) {
                 ctx_buf_release(ctx, a0);
@@ -3111,8 +3791,12 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
                     continue;
                 }
                 x = a0[i];
-                if (n->kind == NODE_ISNAN) {
+                if (n->kind == NODE_ISNAN || n->kind == NODE_NANM) {
                     a0[i] = calc_expr_isnan(x) ? 1.0 : 0.0;
+                    continue;
+                }
+                if (n->kind == NODE_NAN_ZERO) {
+                    a0[i] = calc_expr_isnan(x) ? 0.0 : x;
                     continue;
                 }
                 if (n->kind == NODE_ISINF) {
@@ -3133,6 +3817,10 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
                     case NODE_NOT:   a0[i] = (x == 0.0) ? 1.0 : 0.0; break;
                     case NODE_ABS:   a0[i] = fabs(x); break;
                     case NODE_SQRT:  a0[i] = (x < 0.0) ? illegal : sqrt(x); break;
+                    case NODE_SQR:   a0[i] = x * x; break;
+                    case NODE_RECIP: a0[i] = (x == 0.0) ? 0.0 : (1.0 / x); break;
+                    case NODE_BIN:   a0[i] = (x > 0.0) ? 1.0 : 0.0; break;
+                    case NODE_BINV:  a0[i] = (x > 0.0) ? 0.0 : 1.0; break;
                     case NODE_EXP:   a0[i] = exp(x); break;
                     case NODE_LOG:   a0[i] = (x <= 0.0) ? illegal : log(x); break;
                     case NODE_LOG10: a0[i] = (x <= 0.0) ? illegal : log10(x); break;
@@ -3148,6 +3836,36 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
                     case NODE_FLOOR: a0[i] = floor(x); break;
                     case NODE_CEIL:  a0[i] = ceil(x); break;
                     case NODE_ROUND: a0[i] = round(x); break;
+                    case NODE_TRUNC: a0[i] = trunc(x); break;
+                    case NODE_H2C: {
+                        double v = (x > -1000.0 ? x : -1000.0) + 1000.0;
+                        double boost = v - 900.0;
+                        if (boost < 0.0) boost = 0.0;
+                        else if (boost > 200.0) boost = 200.0;
+                        a0[i] = v + boost * 9.0;
+                        break;
+                    }
+                    case NODE_C2H: {
+                        double boost = x - 900.0;
+                        if (boost < 0.0) boost = 0.0;
+                        else if (boost > 2000.0) boost = 2000.0;
+                        a0[i] = (x - 1000.0) - boost * 0.9;
+                        break;
+                    }
+                    case NODE_ZTOP:
+                        if (x < -8.2923) a0[i] = 1.0;
+                        else if (x > 8.2923) a0[i] = 0.0;
+                        else a0[i] = calc_qg(x);
+                        break;
+                    case NODE_ZTOPC:
+                        a0[i] = calc_qg(x < -8.29 ? -8.29 : x);
+                        break;
+                    case NODE_PTOZ:
+                        a0[i] = (x <= 0.0 || x >= 1.0) ? 0.0 : calc_qginv(x);
+                        break;
+                    case NODE_PTOZC:
+                        a0[i] = (x < 0.0 || x > 1.0) ? illegal : calc_qginv(x);
+                        break;
                     default: break;
                 }
             }
@@ -3161,6 +3879,10 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
         case NODE_DIV:
         case NODE_POW:
         case NODE_MOD:
+        case NODE_REM:
+        case NODE_THR:
+        case NODE_UTHR:
+        case NODE_MAS:
         case NODE_ATAN2:
         case NODE_LT:
         case NODE_LE:
@@ -3203,6 +3925,19 @@ static double *eval_scalar(calc_ctx_t *ctx, size_t width,
                             a0[i] = calc_expr_isnan(r) ? illegal : r;
                         }
                         break;
+                    case NODE_REM: {
+                        double ty = trunc(y);
+                        if (ty == 0.0 || !calc_expr_isfinite(x)) {
+                            a0[i] = illegal;
+                        } else {
+                            double r = fmod(trunc(x), ty);
+                            a0[i] = calc_expr_isnan(r) ? illegal : r;
+                        }
+                        break;
+                    }
+                    case NODE_THR:   a0[i] = (x < y) ? 0.0 : x; break;
+                    case NODE_UTHR:  a0[i] = (x > y) ? 0.0 : x; break;
+                    case NODE_MAS:   a0[i] = (y > 0.0) ? x : 0.0; break;
                     case NODE_ATAN2: a0[i] = atan2(x, y); break;
                     case NODE_LT:    a0[i] = (x < y) ? 1.0 : 0.0; break;
                     case NODE_LE:    a0[i] = (x <= y) ? 1.0 : 0.0; break;
@@ -3357,10 +4092,39 @@ static int infer_const_scalar(const calc_ctx_t *ctx, size_t width,
             *out_val = round(a);
             return calc_expr_isfinite(*out_val);
 
+        case NODE_TRUNC:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = trunc(a);
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_SQR:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = a * a;
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_RECIP:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = (a == 0.0) ? 0.0 : (1.0 / a);
+            return calc_expr_isfinite(*out_val);
+
+        case NODE_BIN:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = (a > 0.0) ? 1.0 : 0.0;
+            return 1;
+
+        case NODE_BINV:
+            if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1)) return 0;
+            *out_val = (a > 0.0) ? 0.0 : 1.0;
+            return 1;
+
         case NODE_ADD:
         case NODE_SUB:
         case NODE_MUL:
         case NODE_DIV:
+        case NODE_REM:
+        case NODE_THR:
+        case NODE_UTHR:
+        case NODE_MAS:
             if (!infer_const_scalar(ctx, width, mask, n->child[0], &a, depth + 1) ||
                 !infer_const_scalar(ctx, width, mask, n->child[1], &b, depth + 1)) {
                 return 0;
@@ -3368,9 +4132,19 @@ static int infer_const_scalar(const calc_ctx_t *ctx, size_t width,
             if (n->kind == NODE_ADD) *out_val = a + b;
             else if (n->kind == NODE_SUB) *out_val = a - b;
             else if (n->kind == NODE_MUL) *out_val = a * b;
-            else {
+            else if (n->kind == NODE_DIV) {
                 if (b == 0.0) return 0;
                 *out_val = a / b;
+            } else if (n->kind == NODE_REM) {
+                double ty = trunc(b);
+                if (ty == 0.0) return 0;
+                *out_val = fmod(trunc(a), ty);
+            } else if (n->kind == NODE_THR) {
+                *out_val = (a < b) ? 0.0 : a;
+            } else if (n->kind == NODE_UTHR) {
+                *out_val = (a > b) ? 0.0 : a;
+            } else {
+                *out_val = (b > 0.0) ? a : 0.0;
             }
             return calc_expr_isfinite(*out_val);
 
@@ -3883,6 +4657,12 @@ calc_status_t calc_eval_chunk(calc_ctx_t *ctx,
     for (s = 0; s < prog->n_scalar_syms; s++) {
         double *slot = &ctx->scalar_slots[(size_t)s * ctx->max_width];
         for (i = 0; i < width; i++) slot[i] = nan_val;
+    }
+
+    /* Reset per-node, per-lane PRNG invocation counters for chunk invariance. */
+    for (s = 0; s < prog->n_rand_nodes; s++) {
+        memset(&ctx->rand_inv[(size_t)s * ctx->max_width], 0,
+               width * sizeof(uint64_t));
     }
 
     /* Bind vector slot 0 (A) to caller inputs; reset other vector slots. */
