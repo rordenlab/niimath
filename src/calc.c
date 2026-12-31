@@ -156,10 +156,9 @@ static int calc_parse_illegal_value(const char *s, double *out) {
 		*out = calc_expr_nan();
 		return 0;
 	}
-	errno = 0;
 	char *end = NULL;
 	double v = strtod(s, &end);
-	if (end == s || *end != '\0' || errno == ERANGE || !calc_expr_isfinite(v))
+	if (end == s || *end != '\0' || !calc_expr_isfinite(v))
 		return 1;
 	*out = v;
 	return 0;
@@ -583,11 +582,10 @@ static int calc_pipeline_impl(nifti_image *nim, int expected_dt,
 			nim->dim[0] = 4;
 		}
 		nim->nvox = (int64_t)nvox_out;
-		if (first_4d && nim->dt == 0.0 && first_4d->dt > 0.0) {
+		if (first_4d && first_4d->dt > 0.0) {
 			nim->dt = first_4d->dt;
 			nim->pixdim[4] = first_4d->dt;
-			if (nim->time_units == 0)
-				nim->time_units = first_4d->time_units;
+			nim->time_units = first_4d->time_units;
 		}
 	}
 
@@ -1004,6 +1002,7 @@ int niimath_calc_main(int argc, char *argv[]) {
 	calc_program_t *prog = NULL;
 	int *out_slots = NULL;
 	nifti_image **in_nims = NULL;
+	nifti_image *pref_ref = NULL;
 	int n_loaded = 0;
 	calc_input_view_t *views = NULL;
 	void *primary_data = NULL;
@@ -1390,10 +1389,13 @@ int niimath_calc_main(int argc, char *argv[]) {
 
 	int64_t nx = 0, ny = 0, nz = 0;
 	nvox_t nvox3d = 0;
+	nvox_t nt0 = 1;
 	nvox_t max_nt = 1;
 	double first_4d_dt = 0.0;
 	int first_4d_time_units = 0;
 
+	const char *pref_ref_name = NULL;
+	nvox_t pref_max_nt = 1;
 	for (int k = 0; k < n_inputs; k++) {
 		const char *fn = in_files[k];
 		if (strcmp(fn, "-") != 0 && !calc_is_zst_name(fn)) {
@@ -1413,13 +1415,40 @@ int niimath_calc_main(int argc, char *argv[]) {
 			} else if (nii_nvox3d(hdr, &h_nvox3d)) {
 				printfx("--calc: '%s' exceeds supported size or has invalid dimensions\n", fn);
 				bad_hdr = 1;
+			} else {
+				nvox_t h_nt = (nvox_t)(hdr->nvox / h_nvox3d);
+				if (!pref_ref) {
+					pref_ref = hdr;
+					pref_ref_name = fn;
+					pref_max_nt = h_nt;
+					hdr = NULL;
+				} else {
+					if (hdr->nx != pref_ref->nx || hdr->ny != pref_ref->ny || hdr->nz != pref_ref->nz) {
+						printfx("--calc: dimension mismatch between '%s' (%lldx%lldx%lld) and '%s' (%lldx%lldx%lld)\n",
+						        pref_ref_name, (long long)pref_ref->nx, (long long)pref_ref->ny, (long long)pref_ref->nz,
+						        fn, (long long)hdr->nx, (long long)hdr->ny, (long long)hdr->nz);
+						bad_hdr = 1;
+					} else if (h_nt != 1 && pref_max_nt != 1 && h_nt != pref_max_nt) {
+						printfx("--calc: incompatible volume count between '%s' (%lld) and '%s' (%lld)\n",
+						        pref_ref_name, (long long)pref_max_nt, fn, (long long)h_nt);
+						bad_hdr = 1;
+					} else if (check_dims && calc_check_same_grid(pref_ref, hdr, pref_ref_name, fn)) {
+						bad_hdr = 1;
+					} else if (h_nt > 1 && pref_max_nt == 1) {
+						pref_max_nt = h_nt;
+					}
+				}
 			}
-			nifti_image_free(hdr);
+			if (hdr) nifti_image_free(hdr);
 			if (bad_hdr) goto cleanup;
 		}
 	}
+	if (pref_ref) {
+		nifti_image_free(pref_ref);
+		pref_ref = NULL;
+	}
 
-	/* Load payloads and validate dimensions + geometry. */
+	/* Load payloads and validate dimensions + geometry (also covers stdin/.zst and TOCTOU). */
 	for (int k = 0; k < n_inputs; k++) {
 		const char *fn = in_files[k];
 		nifti_image *nim = nifti_image_read(fn, 1);
@@ -1450,6 +1479,7 @@ int niimath_calc_main(int argc, char *argv[]) {
 			ny = nim->ny;
 			nz = nim->nz;
 			nvox3d = k_nvox3d;
+			nt0 = k_nt;
 			max_nt = k_nt;
 			if (k_nt > 1) {
 				first_4d_dt = nim->dt;
@@ -1584,11 +1614,10 @@ int niimath_calc_main(int argc, char *argv[]) {
 	tmpl->ndim = (max_nt > 1) ? 4 : 3;
 	tmpl->dim[0] = tmpl->ndim;
 	tmpl->nvox = (int64_t)nvox_out;
-	if (max_nt > 1 && tmpl->dt == 0.0 && first_4d_dt > 0.0) {
+	if (nt0 == 1 && max_nt > 1 && first_4d_dt > 0.0) {
 		tmpl->dt = first_4d_dt;
 		tmpl->pixdim[4] = first_4d_dt;
-		if (tmpl->time_units == 0)
-			tmpl->time_units = first_4d_time_units;
+		tmpl->time_units = first_4d_time_units;
 	}
 	tmpl->cal_min = 0.0;
 	tmpl->cal_max = 0.0;
@@ -1641,6 +1670,8 @@ cleanup:
 		free(extra_datas);
 	}
 	free(primary_data);
+	if (pref_ref)
+		nifti_image_free(pref_ref);
 	if (in_nims) {
 		for (int k = 0; k < n_loaded; k++) {
 			if (in_nims[k])
