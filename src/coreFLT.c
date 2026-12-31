@@ -29,6 +29,7 @@
 #ifdef USING_TIMERS
 #include <time.h>
 #endif
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -8382,10 +8383,10 @@ staticx int nifti_stc_wrap(nifti_image *nim, int *pac, int argc, char *argv[]) {
 /* -calc <expr> [-in <file> ...] [-ignore_nan] [-propagate_nan] [-zero] [-illegal_value <val>]:
  * Evaluate a minccalc-style expression on the current working image (A[0]) plus optional -in
  * operands (A[1], A[2], ...). Supported in both -dt float and -dt double.
- * '-nan' is intentionally NOT a -calc sub-option because '-nan' is an existing niimath unary
- * pipeline op ("replace NaNs with 0") and illegal_value already defaults to NaN (use
- * '-illegal_value nan' to reset after '-zero'). */
-staticx int nifti_calc_wrap(nifti_image *nim, int *pac, int argc, char *argv[]) {
+ * '-nan' and '-seed' are intentionally NOT -calc sub-options because both are existing niimath
+ * pipeline ops (illegal_value already defaults to NaN, and -calc inherits the pipeline's current
+ * -seed value via `rand_seed`). */
+staticx int nifti_calc_wrap(nifti_image *nim, int *pac, int argc, char *argv[], uint64_t rand_seed) {
 	int ac = *pac;
 	const char **extra_files = NULL;
 	size_t n_extra = 0, cap_extra = 0;
@@ -8401,6 +8402,7 @@ staticx int nifti_calc_wrap(nifti_image *nim, int *pac, int argc, char *argv[]) 
 
 	calc_eval_opts_t opts;
 	calc_eval_opts_init(&opts);
+	opts.rand_seed = rand_seed;
 
 	while (ac < argc) {
 		if (!strcmp(argv[ac], "-in")) {
@@ -8840,6 +8842,9 @@ int main64(int argc, char *argv[]) {
 	   and wrongly disqualified the rescale (reproduced with `-gz 0` before -romeo). */
 	int nmutating = 0;
 	int no_image_out = 0;   /* set by an op whose product is a sidecar, not an image (-moco -relative) */
+#ifdef HAVE_CALC
+	uint64_t calc_rand_seed = 1ULL; /* matches calc_eval_opts_init(); updated by pipeline -seed */
+#endif
 	int nkernel = 0; // number of voxels in kernel
 	int *kernel = NULL; // default 3x3x3 kernel is created lazily by the first kernel op
 	char *end = NULL;
@@ -9587,7 +9592,7 @@ int main64(int argc, char *argv[]) {
 #ifdef HAVE_CALC
 			NII_NEED_ARGS(1);
 			ac++;
-			ok = nifti_calc_wrap(nim, &ac, argc, argv);
+			ok = nifti_calc_wrap(nim, &ac, argc, argv, calc_rand_seed);
 			if (ok)
 				goto fail;
 			continue; // ac already advanced past expression and any sub-options
@@ -9913,9 +9918,39 @@ int main64(int argc, char *argv[]) {
 				if (op == smth)
 					ok = nifti_smooth_gauss(nim, v, v, v, -6.0);
 				if (op == seed) {
-					if ((v > 0) && (v < 1))
-						v *= RAND_MAX;
-					srand((unsigned)fabs(v));
+					const char *ss = argv[ac];
+					while (isspace((unsigned char)*ss))
+						ss++;
+					char *uend = NULL;
+					errno = 0;
+					unsigned long long uv = (*ss != '\0' && *ss != '-') ? strtoull(ss, &uend, 10) : 0ULL;
+					int exact_u64 = (uend != NULL && uend != ss && *uend == '\0' && errno != ERANGE);
+#if ULLONG_MAX > UINT64_MAX
+					if (exact_u64 && uv > (unsigned long long)UINT64_MAX)
+						exact_u64 = 0;
+#endif
+					if (exact_u64) {
+						srand((unsigned)uv);
+#ifdef HAVE_CALC
+						calc_rand_seed = (uint64_t)uv;
+#endif
+					} else {
+						double sv = v;
+						if ((sv > 0) && (sv < 1))
+							sv *= RAND_MAX;
+						double asv = fabs(sv);
+						if (asv >= 0.0 && asv < ((double)UINT_MAX + 1.0))
+							srand((unsigned)asv);
+						else if (asv >= ((double)UINT_MAX + 1.0) && asv < ((double)(1ULL << 63) * 2.0))
+							srand((unsigned)(uint64_t)asv);
+#ifdef HAVE_CALC
+						double av = fabs(v);
+						if (av > 0.0 && av < 1.0)
+							av *= 2147483647.0;
+						if (calc_expr_isfinite(av) && av >= 0.0 && av < ((double)(1ULL << 63) * 2.0))
+							calc_rand_seed = (uint64_t)av;
+#endif
+					}
 				}
 			}
 		} // binary operations

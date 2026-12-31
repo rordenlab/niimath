@@ -795,7 +795,9 @@ Evaluate `minccalc`-style voxel expressions across one or more NIfTI images. Thi
 
 Input volumes populate vector `A` as `A[0]`, `A[1]`, and so on. Lowercase identifiers hold scalars and uppercase identifiers hold vectors. Expressions support arithmetic, `^` power, comparisons, `&&`, `||`, `!`, `?:`, `=`, `;`, and `{ ... }` blocks. Control flow supports `if`/`else`, `for { id in V }`, and `let id = expr in`. Vectors support literals `[e1, e2]`, ranges `[a:b]`/`[a:b)`/`(a:b]`/`(a:b)`, comprehensions `{ i in V | expr }`, and indexing `V[i]`.
 
-Built-in scalar functions include `sqrt`, `abs`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `isnan`, `clamp`, and `segment`. Additional function calls include `floor`, `ceil`, `round`, `log10`, `atan2`, `pow`, `mod`, `isinf`, `isfinite`, `sinh`, `cosh`, and `tanh`. Vector reductions include `len`, `sum`, `prod`, `avg`, `max`, `min`, `imax`, and `imin`. `min` and `max` also accept multiple scalar arguments.
+Built-in scalar functions include `sqrt`, `abs`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `isnan`, `clamp`, and `segment`. Extra math functions include `floor`, `ceil`, `round`, `trunc`, `sqr`, `recip`, `log10`, `atan2`, `pow`, `mod`, `rem`, `sinh`, `cosh`, and `tanh`. Masking and finite checks include `thr`, `uthr`, `bin`, `binv`, `mas`, `nan`, `nanm`, `isinf`, and `isfinite`. Imaging transforms include `h2c`, `c2h`, `ztop`, `ztopc`, `ptoz`, and `ptozc`. The `rand()` and `randn()` functions draw deterministic uniform and normal values per voxel. Their draws stay identical across `-eval_width` settings and OpenMP thread counts.
+
+Vector reductions include `len`, `sum`, `prod`, `avg`, `std`, `median`, `perc`, `max`, `min`, `imax`, and `imin`. `min`, `max`, `std`, and `median` also accept multiple scalar arguments. `perc(V, p)` computes linear percentile `p` from 0 to 100 over vector `V`. Added function names require parentheses, so they still work as scalar variables.
 
 | Option | Description |
 |---|---|
@@ -804,8 +806,9 @@ Built-in scalar functions include `sqrt`, `abs`, `exp`, `log`, `sin`, `cos`, `ta
 | `-outfile <sym> <path>` | Write named scalar variable `<sym>` to `<path>`. Repeat for multiple outputs; all positional paths become inputs. |
 | `-filelist <path>` | Read input paths from a file (`-` reads stdin). |
 | `-check_dimensions`, `-nocheck_dimensions` | Require matching world grids (default) or compare voxel dimensions only. |
-| `-propagate_nan`, `-ignore_nan` | Propagate `NaN` in `sum`, `prod`, and `avg` (default), or ignore `NaN` elements. |
+| `-propagate_nan`, `-ignore_nan` | Propagate `NaN` in `sum`, `prod`, `avg`, `std`, `median`, and `perc` (default), or ignore `NaN` elements. |
 | `-nan`, `-zero`, `-illegal_value <val>` | Set the result for illegal operations such as division by zero. Default is `NaN`. |
+| `-seed <n>` | Set the PRNG seed for `rand()` and `randn()` (non-negative number, default 1). |
 | `-eval_width <n>` | Set voxels per evaluation chunk (default 256). |
 | `-dt <float\|double>` | Set calculation precision (default `float`). |
 | `-odt <type>[+]` | Set output datatype (`char`, `short`, `ushort`, `int`, `float`, `double`, `input`, `input_force`). |
@@ -815,12 +818,13 @@ Built-in scalar functions include `sqrt`, `abs`, `exp`, `log`, `sin`, `cos`, `ta
 | `-copy_header`, `-nocopy_header` | Copy full metadata from the first input or copy geometry only. |
 | `-debug`, `-quiet`, `-verbose` | Print the parsed AST or control status messages. |
 
-Pipeline mode also provides `-calc <expr>` inside a normal command chain. The current working image becomes `A[0]`. Add extra inputs with `-in <file>`. Optional `-ignore_nan`, `-propagate_nan`, `-zero`, and `-illegal_value <val>` flags follow `<expr>`. Pipeline `-nan` remains the `fslmaths` NaN-to-zero operation.
+Pipeline mode also provides `-calc <expr>` inside a normal command chain. The current working image becomes `A[0]`. Add extra inputs with `-in <file>`. Optional `-ignore_nan`, `-propagate_nan`, `-zero`, and `-illegal_value <val>` flags follow `<expr>`. Pipeline `-calc` uses the seed from any earlier `-seed <n>` operation (default 1). Pipeline `-nan` and `-seed` remain normal pipeline operations rather than `-calc` flags.
 
 ```
 niimath --calc -e 'A[1] > 0 ? (A[0] - A[1]) / A[1] : 0' a.nii.gz b.nii.gz ratio.nii.gz
 niimath --calc -e 'avg(A)' sub1.nii.gz sub2.nii.gz sub3.nii.gz mean.nii.gz
 niimath --calc -e 'm = avg(A); s = sqrt(avg { i in [0:len(A)) | (A[i] - m)^2 }); m' -outfile m mean.nii.gz -outfile s sd.nii.gz a.nii.gz b.nii.gz c.nii.gz
+niimath --calc -seed 42 -e 'median(A) + 0.1 * randn()' a.nii.gz b.nii.gz c.nii.gz noisy_med.nii.gz
 niimath T1.nii.gz -s 2 -calc 'A[0] > 10 ? log(A[0]) : 0' out.nii.gz
 niimath a.nii.gz -calc 'clamp(A[0] - A[1], 0, 100)' -in b.nii.gz diff.nii.gz
 ```

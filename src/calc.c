@@ -164,6 +164,39 @@ static int calc_parse_illegal_value(const char *s, double *out) {
 	return 0;
 }
 
+static int calc_parse_seed(const char *s, uint64_t *out) {
+	if (!s || !*s || isspace((unsigned char)s[0]) || s[0] == '-')
+		return 1;
+	errno = 0;
+	char *end = NULL;
+	unsigned long long uv = strtoull(s, &end, 10);
+	if (end != s && *end == '\0') {
+		if (errno == ERANGE)
+			return 1;
+#if ULLONG_MAX > UINT64_MAX
+		if (uv > (unsigned long long)UINT64_MAX)
+			return 1;
+#endif
+		*out = (uint64_t)uv;
+		return 0;
+	}
+	/* Reject hex notation so numeric seeds stay strictly decimal. */
+	if ((s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ||
+	    (s[0] == '+' && s[1] == '0' && (s[2] == 'x' || s[2] == 'X')))
+		return 1;
+	errno = 0;
+	end = NULL;
+	double v = strtod(s, &end);
+	if (end == s || *end != '\0' || !calc_expr_isfinite(v) || v < 0.0)
+		return 1;
+	if (v > 0.0 && v < 1.0)
+		v *= 2147483647.0;
+	if (!(v >= 0.0 && v < ((double)(1ULL << 63) * 2.0)))
+		return 1;
+	*out = (uint64_t)v;
+	return 0;
+}
+
 static void calc_init_input_view(calc_input_view_t *iv, const nifti_image *nim,
                                  nvox_t nvox3d, nvox_t nt) {
 	iv->data = nim->data;
@@ -378,6 +411,9 @@ static int calc_run_engine(const calc_program_t *prog,
 			for (int k = 0; k < n_inputs; k++)
 				calc_read_chunk(&views[k], t, v, w, in_ptrs[k]);
 
+			nvox_t out_off = t * nvox3d + v;
+			calc_ctx_set_voxel_offset(ctx, (uint64_t)out_off);
+
 			local_err[0] = '\0';
 			calc_status_t st = calc_eval_chunk(ctx, w,
 			                                   (const double *const *)in_ptrs,
@@ -400,7 +436,6 @@ static int calc_run_engine(const calc_program_t *prog,
 				continue;
 			}
 
-			nvox_t out_off = t * nvox3d + v;
 			if (has_primary)
 				calc_write_chunk(primary_data, out_dt, out_off, w, primary_buf);
 			for (size_t m = 0; m < n_extra_outs; m++)
@@ -630,8 +665,8 @@ static void calc_usage(void) {
 	printfx("  -copy_header / -nocopy_header Preserve or clear non-geometry header metadata (default: copy for 1 input, clear for >1)\n");
 	printfx("\n");
 	printfx("NaN / illegal-operation options:\n");
-	printfx("  -propagate_nan                NaN propagates through sum/prod/avg (default)\n");
-	printfx("  -ignore_nan                   Ignore NaN elements in sum/prod/avg\n");
+	printfx("  -propagate_nan                NaN propagates through sum/prod/avg/std/median/perc (default)\n");
+	printfx("  -ignore_nan                   Ignore NaN elements in sum/prod/avg/std/median/perc\n");
 	printfx("  -nan                          Illegal operations yield NaN (default)\n");
 	printfx("  -zero                         Illegal operations yield 0\n");
 	printfx("  -illegal_value <val>          Illegal operations yield <val> (number or 'nan')\n");
@@ -641,11 +676,21 @@ static void calc_usage(void) {
 	printfx("  -odt <type>[+]                Output datatype: char short ushort int float double input input_force ('+' scales integer range)\n");
 	printfx("  -gz <0|1|-1>                  NIfTI gzip mode (0=uncompressed, 1=compressed, -1=FSLOUTPUTTYPE)\n");
 	printfx("  -p <threads>                  OpenMP thread count (0 = all available)\n");
+	printfx("  -seed <n>                     PRNG seed for rand()/randn() (non-negative number; default 1)\n");
 	printfx("  -eval_width <n>               Voxels evaluated per chunk (1..%d; default %d)\n",
 	        CALC_MAX_EVAL_WIDTH, CALC_DEFAULT_EVAL_WIDTH);
 	printfx("  -debug                        Print compiled expression AST to stderr\n");
 	printfx("  -quiet / -verbose             Control informational output\n");
 	printfx("  -help, --help                 Show this help message\n");
+	printfx("\n");
+	printfx("Built-in functions:\n");
+	printfx("  Math:     sqrt abs exp log log10 pow sin cos tan asin acos atan atan2 sinh cosh tanh\n");
+	printfx("            floor ceil round trunc sqr recip mod rem clamp segment\n");
+	printfx("  Mask/NaN: thr uthr bin binv mas nan nanm isnan isinf isfinite\n");
+	printfx("  Imaging:  h2c c2h ztop ztopc ptoz ptozc\n");
+	printfx("  Random:   rand() randn() (deterministic per voxel, seeded by -seed)\n");
+	printfx("  Vectors:  len sum prod avg std median perc(V,p) max min imax imin\n");
+	printfx("            (min, max, std, median also accept multiple scalar arguments)\n");
 }
 
 static char *calc_read_text_file(const char *path, const char *what, size_t *out_len) {
@@ -1174,6 +1219,17 @@ int niimath_calc_main(int argc, char *argv[]) {
 			}
 			p_specified = 1;
 			n_threads = (int)v;
+		} else if (!strcmp(a, "-seed") || !strcmp(a, "--seed")) {
+			if (i + 1 >= argc) {
+				printfx("--calc: %s requires a non-negative numeric seed\n", a);
+				goto cleanup;
+			}
+			uint64_t seed_val = 0;
+			if (calc_parse_seed(argv[++i], &seed_val)) {
+				printfx("--calc: invalid %s '%s' (expected non-negative number)\n", a, argv[i]);
+				goto cleanup;
+			}
+			opts.rand_seed = seed_val;
 		} else if (!strcmp(a, "-clobber") || !strcmp(a, "--clobber")) {
 			clobber = 1;
 		} else if (!strcmp(a, "-noclobber") || !strcmp(a, "--noclobber") ||
