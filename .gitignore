@@ -5,8 +5,9 @@
 /bin/
 /src/niimath
 /src/niimath-noomp
-# left behind only when `make test`'s stc-test step fails before its cleanup
+# left behind only when `make test`'s stc-test / calc-test steps fail before cleanup
 /src/stc_fft_selftest
+/src/calc_selftest
 /library/borg.nii.gz
 /library/blurred.nii.gz
 dist
@@ -56,6 +57,9 @@ plan_*.md
 
 # ROMEO parity oracle: large derived goldens, regenerate with test/romeo_oracle.sh
 /src/.romeo_obj_flags
+
+# calc_expr object-flag signature stamp (Makefile flag-change detection)
+/src/.calc_expr_obj_flags*
 
 # Copyrighted reference article - never distribute
 fugue.pdf
