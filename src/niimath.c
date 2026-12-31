@@ -40,6 +40,9 @@
 #ifdef HAVE_MEDIC
 	#include "medic.h"
 #endif
+#ifdef HAVE_CALC
+	#include "calc.h"
+#endif
 #ifdef NII2MESH
 	#include <stdbool.h>
 	#include "meshtypes.h"
@@ -199,6 +202,12 @@ int show_help( void ) {
 	printf(" -bwlabel <conn>          : Connected component labelling for non-zero voxels (conn sets neighbors: 6, 18, 26) \n");
 #endif
 	printf(" -c2h                     : reverse h2c transform\n");
+#ifdef HAVE_CALC
+	printf(" -calc <expr> [opts]      : evaluate minccalc-style expression on current image (A[0])\n");
+	printf("                            opts: -in <img> (repeatable: A[1], A[2], ...), -ignore_nan, -propagate_nan, -zero, -illegal_value <val>\n");
+#else
+	printf(" -calc <expr>             : expression math — NOT in this build (rebuild without CALC=0 / with -DENABLE_CALC=ON)\n");
+#endif
 	printf(" -ceil                    : round voxels upwards to the nearest integer\n");
 #ifdef HAVE_CONFORM
 	printf(" -ras                     : reorder and flip dimensions to RAS orientation\n");
@@ -463,6 +472,11 @@ int show_help( void ) {
 #ifdef HAVE_MEDIC
 	printf(" --medic --magnitude <e1..> --phase <e1..> --te-ms <t1,t2,..> --total-readout-time <s> --phase-encoding-direction <i|j|k|i-|j-|k-> --out-prefix <path> : MEDIC multi-echo distortion correction, writes <prefix>_{fieldmaps_native,fieldmaps,displacementmaps} (--medic --help for options)\n");
 #endif
+#ifdef HAVE_CALC
+	printf(" --calc [opts] <in1> [<in2>...] <out> : minccalc-style multi-image expression calculator (--calc --help for options)\n");
+#else
+	printf(" --calc                   : minccalc-style expression calculator — NOT in this build (rebuild without CALC=0 / with -DENABLE_CALC=ON)\n");
+#endif
 	printf(" --compare <ref>          : report if images are identical, terminates without saving new image\n");
 	printf(" --compare <theshr> <ref> : report if images are identical, terminates without saving, exits success if difference less than thresh\n");
 	printf(" filename.nii             : mimic fslhd (can also export to a txt file: 'niimath T1.nii 2> T1.txt') report header and terminate without saving new image\n");
@@ -619,6 +633,14 @@ int main(int argc, char * argv[]) {
 	#ifdef _WIN32
 		_setmode(_fileno(stdin), _O_BINARY);
 	#endif
+	if (argc > 1 && !strcmp(argv[1], "--calc")) {
+#ifdef HAVE_CALC
+		return niimath_calc_main(argc, argv);
+#else
+		fprintf(stderr, "--calc requires a build with HAVE_CALC enabled (rebuild without CALC=0 / with -DENABLE_CALC=ON)\n");
+		return EXIT_FAILURE;
+#endif
+	}
 	if( argc == 2 ) { //special case "niimath img.nii" reports header, a bit like fslhd
 		nifti_image * nim = nifti_image_read(argv[1], 0); // issue 5: read header, but not data
 		if( nim ) {
